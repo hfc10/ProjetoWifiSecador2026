@@ -34,6 +34,11 @@
 const char* SSID_HOTSPOT = WIFI_SSID;
 const char* SENHA_HOTSPOT = WIFI_SENHA;
 
+// Potencia de transmissao do WiFi (maximo). Reduzir (ex.: WIFI_POWER_17dBm, metade) diminui os picos
+// de corrente e alivia fonte fraca, mas na bancada a 17 dBm a pagina passou a perder leituras: o
+// problema de brownout se resolve na fonte, nao aqui.
+#define POTENCIA_WIFI WIFI_POWER_19_5dBm
+
 // Enderecos I2C
 #define ENDERECO_MUX 0x70    // TCA9548A (A0/A1/A2 aterrados)
 #define ENDERECO_SHT40 0x44
@@ -166,6 +171,10 @@ unsigned long ultimoWifiOkMs = 0;
 
 // Motivo do ultimo reinicio (energia, watchdog, brownout...), lido no setup e mostrado na pagina.
 const char* motivoReinicio = "outro";
+
+// Codigo da ultima desconexao do WiFi (wifi_err_reason_t do ESP-IDF; ex.: 15 = handshake recusado,
+// 201 = rede nao encontrada, 202 = senha/autenticacao recusada). Vai pro Serial e pro LCD.
+volatile uint8_t ultimoMotivoWifi = 0;
 
 // ============================================================================
 // Sensores
@@ -1001,7 +1010,12 @@ void atualizarLCD() {
   if (millis() - ultimoLcdMs < INTERVALO_LCD_MS) return;
   ultimoLcdMs = millis();
 
-  lcdLinha(0, "Secador - " + String(modoManual ? "MANUAL" : "AUTOMATICO"));
+  // sem WiFi a linha 0 mostra o motivo (diagnostico no campo, sem computador)
+  if (WiFi.status() == WL_CONNECTED) {
+    lcdLinha(0, "Secador - " + String(modoManual ? "MANUAL" : "AUTOMATICO"));
+  } else {
+    lcdLinha(0, "Sem WiFi - motivo " + String(ultimoMotivoWifi));
+  }
 
   int ultimoLido = (indiceProximoSensor + TOTAL_SENSORES - 1) % TOTAL_SENSORES;
   lcdLinhaSensor(1, sensores[ultimoLido]);
@@ -1152,8 +1166,15 @@ void setup() {
   Serial.print("Conectando no hotspot: ");
   Serial.println(SSID_HOTSPOT);
 
+  // Cada desconexao (ou tentativa recusada) chega aqui com o codigo do motivo
+  WiFi.onEvent([](WiFiEvent_t evento, WiFiEventInfo_t info) {
+    ultimoMotivoWifi = info.wifi_sta_disconnected.reason;
+    Serial.printf("[%lu s] WiFi desconectado, motivo %u\n", millis() / 1000, ultimoMotivoWifi);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
   WiFi.mode(WIFI_STA);
   WiFi.begin(SSID_HOTSPOT, SENHA_HOTSPOT);
+  WiFi.setTxPower(POTENCIA_WIFI);
 
   unsigned long inicioTentativa = millis();
   const unsigned long TIMEOUT_WIFI_MS = 15000;

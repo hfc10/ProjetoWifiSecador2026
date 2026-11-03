@@ -117,6 +117,7 @@ mestre.
 | `TEMPO_MAXIMO_CICLO_S` | 6 h | Encerra o ciclo se a base não secar |
 | `HIST_TAMANHO` × `HIST_INTERVALO_MS` | 720 × 2 min | Histórico de 24 h (RAM) |
 | `WIFI_TIMEOUT_SEGURANCA_MS` | 30 min | Desliga tudo sem WiFi |
+| `POTENCIA_WIFI` | 19,5 dBm | Potência de transmissão (máximo). Reduzir alivia fonte fraca, mas perde leituras com sinal fraco |
 
 Os `PADRAO_*` só valem enquanto o valor não foi salvo pela página.
 
@@ -147,7 +148,12 @@ Os `PADRAO_*` só valem enquanto o valor não foi salvo pela página.
 
 O servidor sobe mesmo se o WiFi não conectar no boot: quando a rede aparecer, a página já responde.
 O rodapé da página mostra o motivo do último reinício (energia, brownout, watchdog, OTA). Durante
-uma atualização OTA as saídas ficam desligadas.
+uma atualização OTA as saídas ficam desligadas. A página só marca "sem conexão" depois de 3 leituras
+seguidas sem resposta (~6 s); uma leitura perdida isolada não gera evento.
+
+Sem WiFi, a primeira linha do LCD mostra `Sem WiFi - motivo NN`, e o Serial registra cada
+desconexão com o código (`wifi_err_reason_t` do ESP-IDF: 2/15 = sessão ou handshake recusado pelo
+roteador, 201 = rede não encontrada, 202–204 = autenticação recusada).
 
 A página calcula a umidade absoluta ("água no ar", g/m³) pela fórmula de Magnus a partir da
 temperatura e da umidade de cada SHT40. Eventos e faixas de aquecimento são montados no navegador.
@@ -215,8 +221,9 @@ Explicacao_Codigo_Secador.pdf   explicação detalhada da lógica e do código
 
 | Sintoma | Causa / solução |
 |---|---|
-| ESP não conecta no WiFi | O Serial mostra o motivo e as redes visíveis. A rede precisa ser 2,4 GHz e WPA2 |
-| Porta COM some e volta ao ligar o WiFi | Alimentação insuficiente; usar a fonte da placa |
+| ESP não conecta no WiFi | O LCD e o Serial mostram o código do motivo; o Serial lista as redes visíveis. A rede precisa ser 2,4 GHz e WPA2 |
+| Depois de reiniciar o ESP, às vezes só reconecta reiniciando o hotspot do Windows | Intermitente, em investigação: anotar o código do LCD quando acontecer |
+| Reinícios com motivo "brownout" (ou a porta COM some e volta) | Alimentação insuficiente: fonte de 12 V fraca não segura os picos do WiFi; trocar a fonte |
 | `read in flex scanner failed` ao compilar | Conflito do OneDrive em `.pio`; rodar `pio run -e <env> -t clean` e excluir `.pio` da sincronização |
 | Secagem empaca (água no ar igual no topo e na base) | Falta renovação de ar; conferir a entrada de ar e o sentido da ventoinha |
 

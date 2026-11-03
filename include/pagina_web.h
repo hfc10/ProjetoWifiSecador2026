@@ -1519,13 +1519,20 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       : 'confira se o ESP32 está ligado e na mesma rede WiFi';
   }
 
+  // Uma leitura perdida no WiFi nao e queda: so marca "sem conexao" depois de FALHAS_PARA_DESCONECTAR
+  // leituras seguidas sem resposta (~6 s). Ate la a tela fica com a ultima leitura, sem evento.
+  var FALHAS_PARA_DESCONECTAR = 3, falhasSeguidas = 0;
+
   async function atualizar() {
     var d;
     try {
       var r = await fetchComTimeout('/dados', {}, 4000);
       if (!r.ok) throw new Error('HTTP ' + r.status);
       d = converterDados(await r.json());
+      falhasSeguidas = 0;
     } catch (e) {
+      falhasSeguidas++;
+      if (ultimosDados && falhasSeguidas < FALHAS_PARA_DESCONECTAR) return;
       // sem resposta: mantem a ultima leitura na tela, marcada como desconectada
       registrarSemConexao();
       d = Object.assign({ sensores: [], historico: [] }, ultimosDados, {

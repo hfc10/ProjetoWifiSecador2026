@@ -47,7 +47,7 @@ Mapa de registradores:
     9  Estagio 2 com ciclo incompleto
 
   Holding Registers extras (leitura e escrita, x10, salvos na NVS; valor invalido e recusado):
-    2  limite de umidade do topo pra LIGAR (%)         padrao 55.0
+    2  limite de umidade do topo pra LIGAR (%)         padrao 50.0
     3  limite de umidade da base pra DESLIGAR (%)      padrao 8.0  (precisa ser menor que o de ligar)
     4  temperatura maxima do modo manual (C)           padrao 50.0
 
@@ -61,7 +61,7 @@ Mapa de registradores:
   manual os coils 0-3 comandam as saidas. O corte por temperatura vale nos dois modos.
 
 Logica de controle (portada do teste_wifi_servidor.cpp): um estagio aquece por vez; liga quando a
-umidade do topo passa do limite, desliga quando a base seca; corta a 85 C e so religa <= 70 C; ciclo
+umidade do topo passa do limite, desliga quando a base seca; corta a 81 C e so religa <= 74 C; ciclo
 cortado por temperatura tem prioridade de retomada (salvo na NVS); a ventoinha 1 fica ligada com
 qualquer estagio aquecendo ou ciclo incompleto; tudo inicia desligado apos reboot; watchdog de 30 s.
 Cada ciclo concluido (base seca) incrementa o contador de ciclos da silica (Holding Register 1).
@@ -165,12 +165,12 @@ const char* CHAVE_CICLO_INCOMPLETO[TOTAL_ESTAGIOS] = { "cicloIncE1", "cicloIncE2
 #define REG_DESDE_MUDANCA_E1 12    // Input Register 12 (E1) e 13 (E2): segundos desde que ligou/desligou
 
 // Limites do controle (mesmos padroes do teste_wifi_servidor.cpp; editaveis por Modbus e salvos na NVS)
-#define PADRAO_LIMITE_LIGAR_UMIDADE 55.0f
+#define PADRAO_LIMITE_LIGAR_UMIDADE 50.0f
 #define PADRAO_LIMITE_DESLIGAR_UMIDADE 8.0f
 #define PADRAO_TEMPERATURA_MAXIMA_MANUAL 50.0f
 // Corte automatico fixo, com histerese: desliga acima de DESLIGAR, so religa em RELIGAR ou menos
-#define TEMPERATURA_DESLIGAR_AUTO 85.0f
-#define TEMPERATURA_RELIGAR_AUTO 70.0f
+#define TEMPERATURA_DESLIGAR_AUTO 81.0f
+#define TEMPERATURA_RELIGAR_AUTO 74.0f
 
 bool modoManual = false;  // sempre inicia em automatico
 float limiteLigarUmidade = PADRAO_LIMITE_LIGAR_UMIDADE;
@@ -235,6 +235,10 @@ Sensor sensores[] = {
 };
 const int TOTAL_SENSORES = sizeof(sensores) / sizeof(sensores[0]);
 int indiceProximoSensor = 0;
+// Vira true depois que o rodizio leu todos os sensores uma vez (~12 s apos ligar). Antes disso o
+// automatico nao liga nenhum estagio: um sensor ainda nao lido parece "sem leitura", e um ciclo
+// pendente de antes da queda de energia perderia a vez pro outro estagio.
+bool leituraInicialCompleta = false;
 
 // Falha de funcionamento: ativa se NENHUM sensor respondeu na ultima leitura de cada um -
 // um unico sensor desconectado ja e sinalizado no proprio Discrete Input dele, isso aqui e
@@ -359,6 +363,7 @@ void lerEAtualizarSensor(Sensor &s) {
 void atualizarProximoSensor() {
   lerEAtualizarSensor(sensores[indiceProximoSensor]);
   indiceProximoSensor = (indiceProximoSensor + 1) % TOTAL_SENSORES;
+  if (indiceProximoSensor == 0) leituraInicialCompleta = true;
 }
 
 // ============================================================================
@@ -420,7 +425,7 @@ void aplicarCorteSeguranca() {
 
 // Controle automatico, sempre UM estagio por vez: desliga quando a base seca (ciclo concluido);
 // liga dando prioridade a ciclo incompleto assim que o topo esfriar ate TEMPERATURA_RELIGAR_AUTO;
-// senao escolhe o topo mais umido acima do limite. A ventoinha 1 fica ligada com qualquer estagio
+// senao liga um estagio com o topo acima do limite (Estagio 1 primeiro). A ventoinha 1 fica ligada com qualquer estagio
 // aquecendo ou ciclo incompleto. So considera sensores com leitura valida.
 void controlarAutomatico() {
   const int topo[TOTAL_ESTAGIOS] = { E1_TOPO, E2_TOPO };
@@ -437,9 +442,11 @@ void controlarAutomatico() {
     }
   }
 
-  if (!algumEstagioAquecendo()) {
+  if (leituraInicialCompleta && !algumEstagioAquecendo()) {  // ver leituraInicialCompleta
     int escolhido = -1;
+    bool pendenteEsfriando = false;  // ciclo pendente que ainda esta quente demais pra retomar
 
+    // com os dois pendentes, o Estagio 1 primeiro (mesmo motivo da partida nova, abaixo)
     for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
       if (!cicloIncompleto[i] || desligadoAgora[i]) continue;
       if (sensorOkAtual[base[i]] && leituraUmidade[base[i]] < limiteDesligarUmidade) {
@@ -450,17 +457,23 @@ void controlarAutomatico() {
         escolhido = i;
         break;
       }
+      if (sensorOkAtual[topo[i]]) pendenteEsfriando = true;
     }
 
-    if (escolhido < 0) {
-      float maiorUmidade = -1;
+    // Os dois querendo: Estagio 1 primeiro - e o estagio principal (o ar que o transformador puxa
+    // entra por baixo e a umidade fica quase toda nele); o Estagio 2 e reserva e raramente molha.
+    // Custo, so com os dois umidos juntos: o E2 regenerando depois manda a umidade dele pro E1
+    // (a ventoinha sopra pra baixo) e o E1 faz mais um ciclo. Nenhum ciclo novo comeca enquanto um
+    // pendente esfria (termina o que comecou primeiro); se o sensor do topo do pendente falhar, ele
+    // nao bloqueia o outro.
+    if (escolhido < 0 && !pendenteEsfriando) {
       for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
         if (cicloIncompleto[i] || desligadoAgora[i]) continue;
         bool quer = sensorOkAtual[topo[i]] && leituraUmidade[topo[i]] > limiteLigarUmidade &&
                     leituraTemperatura[topo[i]] <= TEMPERATURA_RELIGAR_AUTO;
-        if (quer && leituraUmidade[topo[i]] > maiorUmidade) {
-          maiorUmidade = leituraUmidade[topo[i]];
+        if (quer) {
           escolhido = i;
+          break;
         }
       }
     }

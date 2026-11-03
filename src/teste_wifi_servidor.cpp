@@ -2,9 +2,9 @@
  * Secador de Ar - monitoramento e controle via WiFi (ESP32-S3)
  *
  *  - Le 4x SHT40 (topo/base dos 2 estagios) e 1x BMP180 (ambiente) pelo multiplexador I2C TCA9548A.
- *  - Modo AUTOMATICO: liga a resistencia de UM estagio por vez quando a umidade do topo passa do
- *    limite e desliga quando a umidade da base cai; a ventoinha acompanha. Ha corte de seguranca
- *    por temperatura, com histerese e prioridade de retomada pro estagio interrompido.
+ *  - Modo AUTOMATICO: regenera UM estagio por vez, do topo umido ate a base secar; no meio a
+ *    resistencia e dosada (controle de potencia) pra segurar o topo na temperatura alvo, com corte
+ *    de emergencia fixo. A ventoinha acompanha; ciclo interrompido por reboot retoma com prioridade.
  *  - Watchdog (30s): reinicia o ESP sozinho se o loop() travar por qualquer motivo.
  *  - Modo MANUAL: liga/desliga estagios e ventoinha direto pela pagina e ajusta os limites.
  *  - Pagina web com leituras, graficos de tendencia e atualizacao de firmware por OTA (/update).
@@ -24,6 +24,7 @@
 #include <Preferences.h>
 #include <esp_task_wdt.h>
 #include "credenciais.h"
+#include "pagina_web.h"
 
 // ============================================================================
 // Configuracao
@@ -51,6 +52,7 @@ const char* SENHA_HOTSPOT = WIFI_SENHA;
 const int PINOS_RESISTENCIA[TOTAL_ESTAGIOS] = { PINO_RES_ESTAGIO1, PINO_RES_ESTAGIO2 };
 const int PINOS_LED[TOTAL_ESTAGIOS] = { PINO_LED1, PINO_LED2 };
 const char* CHAVE_CICLO_INCOMPLETO[TOTAL_ESTAGIOS] = { "cicloIncE1", "cicloIncE2" };
+const char* CHAVE_TEMPO_CICLO[TOTAL_ESTAGIOS] = { "tempoCicE1", "tempoCicE2" };
 
 // Intervalos (ms)
 #define INTERVALO_LEITURA_MS 2000  // le um sensor e executa o controle
@@ -58,15 +60,40 @@ const char* CHAVE_CICLO_INCOMPLETO[TOTAL_ESTAGIOS] = { "cicloIncE1", "cicloIncE2
 
 // Limites do controle automatico. Os valores em uso ficam nas variaveis abaixo: sao ajustaveis
 // pela pagina (modo manual) e salvos na NVS; os PADRAO_* valem so enquanto nada foi salvo.
-#define PADRAO_LIMITE_LIGAR_UMIDADE 55       // umidade no topo que dispara o aquecimento
+#define PADRAO_LIMITE_LIGAR_UMIDADE 50       // umidade no topo que dispara o aquecimento
 #define PADRAO_LIMITE_DESLIGAR_UMIDADE 8     // umidade na base que confirma que secou
 #define PADRAO_TEMPERATURA_MAXIMA_MANUAL 50  // corte de seguranca no modo manual: temperatura do topo
 
-// Corte de temperatura do modo automatico: fixo no firmware (nao editavel pela pagina), com
-// histerese pra nao ficar ligando/desligando toda hora perto do limite - desliga acima de
-// TEMPERATURA_DESLIGAR_AUTO, so liga de novo quando cair abaixo de TEMPERATURA_RELIGAR_AUTO.
-#define TEMPERATURA_DESLIGAR_AUTO 84.0f
-#define TEMPERATURA_RELIGAR_AUTO 67.0f
+// Controle de potencia do automatico. Os sensores do topo ficam colados na placa de aluminio das
+// resistencias e a manta segura o calor: liga/desliga ate um limite passava do ponto (~5 C depois
+// de desligar) e demorava demais pra esfriar, deixando a resistencia quase sempre desligada. Agora
+// a resistencia e dosada numa janela de JANELA_POTENCIA_MS (ex.: 40% = 8 s ligada e 12 s
+// desligada) pra segurar o topo na temperatura alvo:
+//  - abaixo de alvo - BANDA_PROPORCIONAL_C: potencia maxima; chegando no alvo ela cai aos poucos;
+//  - correcao lenta (integral) acerta a potencia que segura a temperatura parada no alvo;
+//  - acima de TEMPERATURA_EMERGENCIA corta na hora (so volta quando cair abaixo do alvo).
+// O alvo e ajustavel pela pagina em qualquer modo (salvo na NVS); a emergencia e fixa.
+#define PADRAO_TEMPERATURA_ALVO 85.0f
+#define TEMPERATURA_ALVO_MINIMA 30.0f
+#define TEMPERATURA_EMERGENCIA 105.0f        // SHT40 aguenta 125 C: sobra folga
+#define TEMPERATURA_ALVO_MAXIMA (TEMPERATURA_EMERGENCIA - 5.0f)
+#define BANDA_PROPORCIONAL_C 10.0f
+#define TEMPO_INTEGRAL_S 900.0f              // 1 C de erro por 15 min muda a potencia em 10%
+#define JANELA_POTENCIA_MS 20000UL
+// O sensor sente o calor da chapinha com atraso de alguns minutos: a parte proporcional olha pra
+// temperatura prevista daqui a TEMPO_PREVISAO_S (pela velocidade de subida no ultimo minuto) e
+// reduz antes de chegar. E a potencia do automatico vai no maximo a POTENCIA_MAXIMA: a 100% a
+// chapinha acumula calor demais e passa do alvo; segurar a temperatura com a manta pede pouco.
+#define TEMPO_PREVISAO_S 240.0f
+#define JANELA_TAXA_MS 60000UL
+#define POTENCIA_MAXIMA 0.6f
+
+// Tempo maximo de um ciclo no automatico: se a base nao secar em 6 h (ar que nao renova, ar de fora
+// muito umido, sensor da base com problema), encerra sem contar como concluido e libera o outro
+// estagio. O tempo so corre com o ciclo rodando e fica salvo na NVS a cada 10 min: queda de energia
+// no meio nao zera a conta.
+#define TEMPO_MAXIMO_CICLO_S (6UL * 3600UL)
+#define INTERVALO_SALVAR_TEMPO_CICLO_S 600
 
 // ============================================================================
 // Estado do sistema
@@ -84,29 +111,61 @@ float limiteLigarUmidade = PADRAO_LIMITE_LIGAR_UMIDADE;
 float limiteDesligarUmidade = PADRAO_LIMITE_DESLIGAR_UMIDADE;
 float temperaturaMaximaManual = PADRAO_TEMPERATURA_MAXIMA_MANUAL;
 
+float temperaturaAlvo = PADRAO_TEMPERATURA_ALVO;
+
+// estagioAquecendo = ciclo de regeneracao em andamento (no manual: resistencia ligada pelo botao).
+// A resistencia em si segue potencia[] dentro da janela (no manual a potencia e sempre 100%).
 bool estagioAquecendo[TOTAL_ESTAGIOS] = { false, false };
 unsigned long ultimaMudancaEstagioMs[TOTAL_ESTAGIOS] = { 0, 0 };  // millis() da ultima vez que ligou/desligou
+float potencia[TOTAL_ESTAGIOS] = { 0, 0 };         // 0 a 1, aplicada na janela atual
+float integralPotencia[TOTAL_ESTAGIOS] = { 0, 0 }; // parte lenta (integral) do controle
+bool emergencia[TOTAL_ESTAGIOS] = { false, false }; // topo passou de TEMPERATURA_EMERGENCIA
+float taxaSubida[TOTAL_ESTAGIOS] = { 0, 0 };       // C/s do topo no ultimo minuto (pra previsao)
+float tempRefTaxa[TOTAL_ESTAGIOS] = { 0, 0 };
+unsigned long msRefTaxa[TOTAL_ESTAGIOS] = { 0, 0 };
+unsigned long inicioJanelaMs = 0;
+unsigned long ultimoControlePotenciaMs = 0;
 bool ventoinhaLigada = false;
-bool ventoinha2Ligada = false;   // so o modo manual liga; no automatico fica sempre desligada
+bool ventoinha2Ligada = false;   // ventoinha de teste: so a pagina liga (nos dois modos); o automatico nao mexe
 
-// true quando o estagio foi desligado pelo corte de temperatura maxima antes da base terminar de
-// secar (ciclo interrompido, nao concluido). Da prioridade pra retomar esse estagio assim que a
-// temperatura cair, sem depender do topo estar umido de novo (o topo seca primeiro que a base e
-// nunca mais voltaria a pedir sozinho). Volta a false quando o estagio termina de verdade (base
-// seca). Salvo na NVS: se o ESP reiniciar no meio de um ciclo incompleto (queda de energia, etc.),
-// a prioridade nao se perde - so a resistencia em si nao volta ligada sozinha (estagioAquecendo
-// comeca sempre desligado no boot, de proposito, por seguranca).
+// "Ciclo em andamento": vira true quando o automatico liga um estagio e so volta a false quando a
+// base dele seca (ciclo concluido). Salvo na NVS: se o ESP reiniciar no meio (queda de energia), o
+// ciclo e retomado com prioridade, sem depender do topo estar umido de novo (o topo seca antes da
+// base e nao voltaria a pedir sozinho). A resistencia em si nunca volta ligada sozinha no boot
+// (estagioAquecendo comeca sempre desligado, de proposito); so essa marca sobrevive. Entrar no
+// modo manual apaga as marcas.
 bool cicloIncompleto[TOTAL_ESTAGIOS] = { false, false };
+
+// Tempo do ciclo atual (s), somado enquanto o estagio aquece no automatico; salvo na NVS junto com
+// o ciclo em andamento. Zera ao comecar um ciclo novo e ao terminar.
+float segundosCiclo[TOTAL_ESTAGIOS] = { 0, 0 };
+// Ultimo ciclo do estagio encerrado por TEMPO_MAXIMO_CICLO_S (aviso na pagina ate o proximo ciclo).
+bool cicloEsgotado[TOTAL_ESTAGIOS] = { false, false };
+// Depois de encerrar pelo tempo maximo o estagio so volta a ligar quando o topo tiver secado (abaixo
+// do limite de ligar). Sem isso, com o topo ainda umido ele religaria na hora, em ciclos de 6 h.
+bool travaTempoMaximo[TOTAL_ESTAGIOS] = { false, false };
+
+// Ciclos de regeneracao concluidos (base secou no automatico). Mesma chave "ciclos" da NVS que o
+// teste_modbus.cpp usa: na mesma placa os dois firmwares continuam a mesma contagem.
+uint32_t ciclosRegeneracao = 0;
+// Referencia de vida util da silica (mesmo valor de exemplo do teste_modbus.cpp, ate ter o numero
+// real do fabricante). So aparece na pagina; o controle nao usa.
+#define CICLOS_MAXIMOS_SILICA 5000
 
 unsigned long ultimaLeituraMs = 0;
 unsigned long ultimoLcdMs = 0;
 unsigned long ultimoHistoricoMs = 0;
 
 // Se ficar sem WiFi por mais que isso, corta as resistencias por seguranca (ninguem estaria
-// supervisionando pela pagina). No dia que trocar pra Modbus, e so trocar a condicao "sem WiFi"
-// por "mestre Modbus sem perguntar nada ha um tempo" - a logica de corte continua a mesma.
-#define WIFI_TIMEOUT_SEGURANCA_MS 60000
+// supervisionando pela pagina). 30 min: queda curta do roteador/hotspot nao interrompe a secagem,
+// e a temperatura continua protegida sem WiFi (emergencia, POTENCIA_MAXIMA e TEMPO_MAXIMO_CICLO_S).
+// No dia que trocar pra Modbus, e so trocar a condicao "sem WiFi" por "mestre Modbus sem perguntar
+// nada ha um tempo" - a logica de corte continua a mesma.
+#define WIFI_TIMEOUT_SEGURANCA_MS (30UL * 60UL * 1000UL)
 unsigned long ultimoWifiOkMs = 0;
+
+// Motivo do ultimo reinicio (energia, watchdog, brownout...), lido no setup e mostrado na pagina.
+const char* motivoReinicio = "outro";
 
 // ============================================================================
 // Sensores
@@ -127,7 +186,7 @@ struct Sensor {
 enum IndiceSensor { E1_TOPO, E1_BASE, E2_TOPO, E2_BASE };
 
 // O canal 3 do multiplexador nao esta disponivel na placa.
-// LM35 (GPIO3) removido: confirmado que trava o servidor. Fica desligado ate mudar de pino/investigar.
+// O LM35 da placa (GPIO3, analogico) e lido direto no ADC, sem o mux; so tem temperatura.
 Sensor sensores[] = {
   {"Estagio 1 - Topo",      1, TIPO_SHT40,  NAN, NAN, false},
   {"Estagio 1 - Base",      0, TIPO_SHT40,  NAN, NAN, false},
@@ -138,6 +197,10 @@ Sensor sensores[] = {
 };
 const int TOTAL_SENSORES = sizeof(sensores) / sizeof(sensores[0]);
 int indiceProximoSensor = 0;
+// Vira true depois que o rodizio leu todos os sensores uma vez (~12 s apos ligar). Antes disso o
+// automatico nao liga nenhum estagio: um sensor ainda nao lido parece "sem leitura", e um ciclo
+// pendente de antes da queda de energia perderia a vez pro outro estagio.
+bool leituraInicialCompleta = false;
 
 // Liga somente o canal informado no multiplexador (o registrador e sobrescrito, os demais desligam).
 bool selecionarCanalMux(uint8_t canal) {
@@ -152,7 +215,20 @@ bool dispositivoPresente(uint8_t endereco) {
   return Wire.endTransmission() == 0;
 }
 
-// SHT40: comando de alta precisao (0xFD); temperatura e umidade voltam juntas em 6 bytes.
+// CRC-8 do SHT40 (polinomio 0x31, inicio 0xFF, conforme a ficha tecnica): confere os 2 bytes de um valor.
+uint8_t crcSHT40(uint8_t msb, uint8_t lsb) {
+  uint8_t crc = 0xFF;
+  uint8_t dados[2] = { msb, lsb };
+  for (int i = 0; i < 2; i++) {
+    crc ^= dados[i];
+    for (int bit = 0; bit < 8; bit++) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : (crc << 1);
+  }
+  return crc;
+}
+
+// SHT40: comando de alta precisao (0xFD); temperatura e umidade voltam juntas em 6 bytes, cada
+// valor seguido do seu CRC. Byte corrompido no I2C (ruido do TRIAC, fio longo) descarta a leitura,
+// como nas bibliotecas da Sensirion e da Adafruit.
 bool lerSHT40(float &temperatura, float &umidade) {
   Wire.beginTransmission(ENDERECO_SHT40);
   Wire.write(0xFD);
@@ -160,10 +236,11 @@ bool lerSHT40(float &temperatura, float &umidade) {
   delay(10);  // tempo maximo de conversao (~8,2 ms)
   if (Wire.requestFrom((int)ENDERECO_SHT40, 6) != 6) return false;
 
-  uint16_t rawTemp = (Wire.read() << 8) | Wire.read();
-  Wire.read();  // CRC da temperatura (nao verificado)
-  uint16_t rawUmid = (Wire.read() << 8) | Wire.read();
-  Wire.read();  // CRC da umidade (nao verificado)
+  uint8_t b[6];
+  for (int i = 0; i < 6; i++) b[i] = Wire.read();
+  if (crcSHT40(b[0], b[1]) != b[2] || crcSHT40(b[3], b[4]) != b[5]) return false;
+  uint16_t rawTemp = (b[0] << 8) | b[1];
+  uint16_t rawUmid = (b[3] << 8) | b[4];
 
   temperatura = -45.0 + 175.0 * ((float)rawTemp / 65535.0);
   umidade = -6.0 + 125.0 * ((float)rawUmid / 65535.0);
@@ -187,10 +264,10 @@ void lerBMP180(float &temperatura, float &pressao) {
   pressao = sensorBMP.getPressure();
 }
 
-// LM35 da propria placa: 10 mV/C, leitura direta no ADC (sem passar pelo mux).
+// LM35 da propria placa: 10 mV/C, leitura direta no ADC (sem passar pelo mux). analogReadMilliVolts
+// usa a calibracao de fabrica do ADC (mais preciso que converter o analogRead com 3,3 V fixo).
 void lerLM35(float &temperatura) {
-  float tensao = analogRead(PINO_TEMP_PLACA) * 3.3f / 4095.0f;
-  temperatura = tensao * 100.0f;
+  temperatura = analogReadMilliVolts(PINO_TEMP_PLACA) / 10.0f;
 }
 
 // Le um sensor pelo seu canal do mux. Sensor ausente ou sem resposta fica com ok = false.
@@ -216,19 +293,35 @@ void lerSensor(Sensor &s) {
   s.ok = ok;
 }
 
-// Le um sensor por vez, em rodizio, para nao travar o loop lendo todos de uma vez.
+// Le um sensor por vez, em rodizio, para nao travar o loop lendo todos de uma vez. Com algum
+// estagio aquecendo, uma leitura sim e outra nao vai pro topo dele (a cada ~4 s em vez de ~12 s):
+// e a temperatura que o controle de potencia e os cortes acompanham.
 void atualizarProximoSensor() {
+  static bool vezDoTopo = false;
+  static int proximoTopo = 0;
+  vezDoTopo = !vezDoTopo;
+  if (vezDoTopo) {
+    for (int k = 0; k < TOTAL_ESTAGIOS; k++) {
+      int i = (proximoTopo + k) % TOTAL_ESTAGIOS;
+      if (estagioAquecendo[i]) {
+        lerSensor(sensores[i == 0 ? E1_TOPO : E2_TOPO]);
+        proximoTopo = i + 1;
+        return;
+      }
+    }
+  }
   lerSensor(sensores[indiceProximoSensor]);
   indiceProximoSensor = (indiceProximoSensor + 1) % TOTAL_SENSORES;
+  if (indiceProximoSensor == 0) leituraInicialCompleta = true;
 }
 
 // ============================================================================
 // Historico (graficos de tendencia)
 // ============================================================================
 
-// 1 ponto a cada 2 min, 360 pontos = 12h de historico (RAM: 6 sensores * 360 * 2 valores * 4 bytes
-// = ~17 KB, tranquilo pro ESP32-S3). Cobre um teste de bancada de um dia inteiro sem perder pontos.
-#define HIST_TAMANHO 360
+// 1 ponto a cada 2 min, 720 pontos = 24 h de historico (RAM: 6 sensores * 720 * 2 valores * 4 bytes
+// = ~35 KB, tranquilo pro ESP32-S3). Cobre um dia inteiro de teste de campo sem perder pontos.
+#define HIST_TAMANHO 720
 #define HIST_INTERVALO_MS 120000
 
 float histTemperatura[TOTAL_SENSORES][HIST_TAMANHO];
@@ -269,6 +362,12 @@ void definirEstagio(int i, bool valor) {
   if (estagioAquecendo[i] != valor) {
     estagioAquecendo[i] = valor;
     ultimaMudancaEstagioMs[i] = millis();
+    // potencia: manual liga direto em 100%; o automatico calcula no proximo controle (ate 2 s)
+    potencia[i] = (valor && modoManual) ? 1.0f : 0.0f;
+    integralPotencia[i] = 0;
+    emergencia[i] = false;
+    taxaSubida[i] = 0;
+    msRefTaxa[i] = 0;  // a velocidade de subida recomeca a ser medida
   }
 }
 
@@ -286,57 +385,109 @@ bool algumCicloIncompleto() {
   return false;
 }
 
-// Escreve nos pinos o estado atual dos estagios (resistencia + LED) e da ventoinha.
+// Grava o ciclo em andamento do estagio (marca + tempo) na NVS.
+void salvarCiclo(int i) {
+  preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], cicloIncompleto[i]);
+  preferencias.putUInt(CHAVE_TEMPO_CICLO[i], (uint32_t)segundosCiclo[i]);
+}
+
+// Ciclo terminou ou foi descartado: apaga a marca e zera o tempo.
+void encerrarCiclo(int i) {
+  cicloIncompleto[i] = false;
+  segundosCiclo[i] = 0;
+  salvarCiclo(i);
+}
+
+// Escreve nos pinos o estado atual. Chamada a cada volta do loop(): cada resistencia fica ligada
+// so a fracao potencia[] de cada janela de JANELA_POTENCIA_MS. O LED mostra o ciclo em andamento.
 void aplicarSaidas() {
+  unsigned long agora = millis();
+  if (agora - inicioJanelaMs >= JANELA_POTENCIA_MS) inicioJanelaMs = agora;
+  unsigned long dentroDaJanela = agora - inicioJanelaMs;
   for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    digitalWrite(PINOS_RESISTENCIA[i], estagioAquecendo[i] ? HIGH : LOW);
+    bool ligada = estagioAquecendo[i] && dentroDaJanela < (unsigned long)(potencia[i] * JANELA_POTENCIA_MS);
+    digitalWrite(PINOS_RESISTENCIA[i], ligada ? HIGH : LOW);
     digitalWrite(PINOS_LED[i], estagioAquecendo[i] ? HIGH : LOW);
   }
   digitalWrite(PINO_VENTOINHA, ventoinhaLigada ? HIGH : LOW);
   digitalWrite(PINO_VENTOINHA2, ventoinha2Ligada ? HIGH : LOW);
 }
 
-// Corte de seguranca por temperatura do topo, roda em QUALQUER modo (inclusive manual - evita
-// que uma resistencia ligada manualmente pelo operador passe do limite se ele esquecer de
-// desligar durante um teste de bancada). No automatico usa o limite fixo TEMPERATURA_DESLIGAR_AUTO;
-// no manual usa o limite ajustavel temperaturaMaximaManual. Retorna true se desligou algo.
-bool aplicarCorteSeguranca() {
+// Corte de seguranca do modo MANUAL (teste de bancada): resistencia ligada pelo botao desliga se
+// o topo passar de temperaturaMaximaManual, caso o operador esqueca de desligar. No automatico
+// quem cuida da temperatura e o controle de potencia (atualizarPotencia).
+void aplicarCorteManual() {
+  if (!modoManual) return;
   Sensor* sensorTopo[TOTAL_ESTAGIOS] = { &sensores[E1_TOPO], &sensores[E2_TOPO] };
-  float limite = modoManual ? temperaturaMaximaManual : TEMPERATURA_DESLIGAR_AUTO;
-  bool desligou = false;
-
   for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
     if (!estagioAquecendo[i]) continue;
     const Sensor &topo = *sensorTopo[i];
-    if (topo.ok && topo.temperatura > limite) {
-      definirEstagio(i, false);
-      if (!modoManual) {  // corte no manual e teste de bancada: nao vira prioridade no automatico
-        cicloIncompleto[i] = true;
-        preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], true);
-      }
-      desligou = true;
-    }
+    if (topo.ok && topo.temperatura > temperaturaMaximaManual) definirEstagio(i, false);
   }
-  return desligou;
+}
+
+// Potencia do estagio i no automatico, pela temperatura do topo (sensor na placa das resistencias):
+//  - proporcional sobre a temperatura PREVISTA (atual + velocidade de subida x TEMPO_PREVISAO_S):
+//    potencia maxima ate alvo - BANDA, caindo ate 0 no alvo; reduz antes de chegar;
+//  - integral lenta sobre a temperatura atual, que acerta a potencia que segura o alvo;
+//  - limitada a POTENCIA_MAXIMA.
+// Sem leitura do topo nao aquece; acima da emergencia corta ate cair abaixo do alvo.
+void atualizarPotencia(int i, float dtSeg) {
+  if (!estagioAquecendo[i]) { potencia[i] = 0; return; }
+  if (modoManual) { potencia[i] = 1.0f; return; }  // manual: liga direto (aplicarCorteManual protege)
+
+  const Sensor &topo = sensores[i == 0 ? E1_TOPO : E2_TOPO];
+  if (!topo.ok) { potencia[i] = 0; return; }
+
+  if (topo.temperatura >= TEMPERATURA_EMERGENCIA) emergencia[i] = true;
+  else if (emergencia[i] && topo.temperatura < temperaturaAlvo) emergencia[i] = false;
+  if (emergencia[i]) { potencia[i] = 0; return; }
+
+  // velocidade de subida, medida a cada minuto
+  unsigned long agora = millis();
+  if (msRefTaxa[i] == 0) {
+    msRefTaxa[i] = agora;
+    tempRefTaxa[i] = topo.temperatura;
+  } else if (agora - msRefTaxa[i] >= JANELA_TAXA_MS) {
+    taxaSubida[i] = (topo.temperatura - tempRefTaxa[i]) / ((agora - msRefTaxa[i]) / 1000.0f);
+    msRefTaxa[i] = agora;
+    tempRefTaxa[i] = topo.temperatura;
+  }
+  float prevista = topo.temperatura + taxaSubida[i] * TEMPO_PREVISAO_S;
+
+  float erro = (temperaturaAlvo - prevista) / BANDA_PROPORCIONAL_C;
+  float erroAtual = (temperaturaAlvo - topo.temperatura) / BANDA_PROPORCIONAL_C;
+  float saida = erro + integralPotencia[i];
+  // a integral so acumula quando a saida nao esta travada no maximo ou em 0 no sentido do erro
+  // (senao, depois de um aquecimento longo, ela passaria do ponto ao chegar no alvo)
+  bool travadaEmCima = saida >= POTENCIA_MAXIMA && erroAtual > 0;
+  bool travadaEmBaixo = saida <= 0.0f && erroAtual < 0;
+  if (!travadaEmCima && !travadaEmBaixo) {
+    integralPotencia[i] = constrain(integralPotencia[i] + erroAtual * dtSeg / TEMPO_INTEGRAL_S, 0.0f, POTENCIA_MAXIMA);
+  }
+  potencia[i] = constrain(erro + integralPotencia[i], 0.0f, POTENCIA_MAXIMA);
 }
 
 // Controle automatico, sempre UM estagio por vez: enquanto um regenera, o outro fica de guarda.
-//  - Desliga: fim normal (umidade da base abaixo do limite) ou corte de seguranca por temperatura
-//    (tratado em aplicarCorteSeguranca, chamada antes desta).
-//  - Liga: da prioridade a um estagio com ciclo incompleto (foi cortado por temperatura antes da
-//    base terminar de secar) assim que a temperatura dele cair abaixo de TEMPERATURA_RELIGAR_AUTO -
-//    nao depende do topo estar umido de novo, ja que o topo seca primeiro que a base e nao voltaria
-//    a pedir sozinho. So se nenhum estagio tiver ciclo incompleto pronto pra retomar, escolhe um
-//    novo pelo topo mais umido (o mesmo criterio de sempre). Um estagio que acabou de secar a base
-//    nao religa no mesmo ciclo.
-//  - A ventoinha liga enquanto qualquer estagio estiver aquecendo.
+//  - O ciclo vai do topo umido ate a base secar; no meio a resistencia e dosada pra segurar o topo
+//    na temperatura alvo (atualizarPotencia). Temperatura nao encerra o ciclo: acima do alvo a
+//    potencia so cai, e acima da emergencia vai a zero ate esfriar.
+//  - Desliga: base abaixo do limite (ciclo concluido) ou TEMPO_MAXIMO_CICLO_S de ciclo (encerrado
+//    sem concluir; o estagio so volta a ligar depois que o topo secar).
+//  - Liga: primeiro um ciclo incompleto (o ESP reiniciou no meio dele - fica salvo na NVS), sem
+//    depender do topo estar umido de novo. Senao, um estagio com o topo umido, dando preferencia
+//    ao Estagio 1 (ver 2b). Um estagio que acabou de secar a base nao religa no mesmo ciclo.
+//  - A ventoinha liga enquanto qualquer estagio estiver aquecendo ou com ciclo incompleto.
 // So considera sensores com leitura valida (ok): sensor ausente nunca liga nada.
-// No modo manual, so roda o corte de seguranca acima; os dois estagios podem ficar ligados juntos.
+// No modo manual so roda o corte do manual; os dois estagios podem ficar ligados juntos.
 void controlarEstagios() {
-  bool segurancaDesligou = aplicarCorteSeguranca();
+  unsigned long agora = millis();
+  float dtSeg = ultimoControlePotenciaMs ? (agora - ultimoControlePotenciaMs) / 1000.0f : 0.0f;
+  ultimoControlePotenciaMs = agora;
 
   if (modoManual) {
-    if (segurancaDesligou) aplicarSaidas();
+    aplicarCorteManual();
+    for (int i = 0; i < TOTAL_ESTAGIOS; i++) atualizarPotencia(i, dtSeg);
     return;
   }
 
@@ -344,53 +495,70 @@ void controlarEstagios() {
   Sensor* sensorBase[TOTAL_ESTAGIOS] = { &sensores[E1_BASE], &sensores[E2_BASE] };
   bool desligadoAgora[TOTAL_ESTAGIOS] = { false, false };
 
-  // 1) Desligamentos (base seca - temperatura ja tratada acima)
+  // Trava do tempo maximo: solta quando o topo do estagio secar
+  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
+    if (travaTempoMaximo[i] && sensorTopo[i]->ok && sensorTopo[i]->umidadeOuPressao < limiteLigarUmidade) {
+      travaTempoMaximo[i] = false;
+    }
+  }
+
+  // 1) Desligamentos (base seca = ciclo concluido; tempo maximo = encerrado sem concluir)
   for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
     if (!estagioAquecendo[i]) continue;
     const Sensor &base = *sensorBase[i];
 
     bool baseSeca = base.ok && base.umidadeOuPressao < limiteDesligarUmidade;
+    bool tempoEsgotado = segundosCiclo[i] >= TEMPO_MAXIMO_CICLO_S;
 
-    if (baseSeca) {
+    if (baseSeca || tempoEsgotado) {
       definirEstagio(i, false);
       desligadoAgora[i] = true;
-      cicloIncompleto[i] = false;  // terminou de verdade - nao e mais prioridade
-      preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], false);
+      encerrarCiclo(i);  // nao e mais prioridade
+      if (baseSeca) {
+        ciclosRegeneracao++;  // ciclo concluido: conta pra vida util da silica
+        preferencias.putUInt("ciclos", ciclosRegeneracao);
+      } else {
+        cicloEsgotado[i] = true;
+        travaTempoMaximo[i] = true;
+      }
     }
   }
 
-  // 2) Partida: so se nenhum estagio estiver aquecendo
-  if (!algumEstagioAquecendo()) {
+  // 2) Partida: so se nenhum estagio estiver aquecendo e todos os sensores ja tiverem sido lidos
+  //    desde que o ESP ligou (ver leituraInicialCompleta)
+  if (leituraInicialCompleta && !algumEstagioAquecendo()) {
     int escolhido = -1;
 
-    // 2a) Prioridade: retomar um ciclo incompleto assim que a temperatura tiver caido o suficiente.
+    // 2a) Prioridade: retomar um ciclo incompleto (o controle de potencia cuida da temperatura).
+    //     Com os dois pendentes, o Estagio 1 primeiro (mesmo motivo do 2b).
     for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
       if (!cicloIncompleto[i] || desligadoAgora[i]) continue;
       const Sensor &base = *sensorBase[i];
       if (base.ok && base.umidadeOuPressao < limiteDesligarUmidade) {
         // a base ja esta seca (ex: reboot quase no fim do ciclo): nada a retomar
-        cicloIncompleto[i] = false;
-        preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], false);
+        encerrarCiclo(i);
         continue;
       }
-      const Sensor &topo = *sensorTopo[i];
-      if (topo.ok && topo.temperatura <= TEMPERATURA_RELIGAR_AUTO) {
+      if (sensorTopo[i]->ok) {  // sem o sensor do topo nao da pra controlar: nao bloqueia o outro
         escolhido = i;
         break;  // so um estagio aquece por vez
       }
     }
 
-    // 2b) Sem ciclo incompleto pronto pra retomar: escolhe um novo pelo topo mais umido
+    // 2b) Sem ciclo incompleto pra retomar: liga um estagio com o topo umido. Se os dois quiserem,
+    //     o Estagio 1 vai primeiro: ele e o estagio principal (o ar que o transformador puxa entra
+    //     por baixo, entao a umidade fica quase toda nele) e o Estagio 2 e reserva, raramente
+    //     molha. Custo, so quando os dois estao umidos juntos: a regeneracao do E2 depois manda a
+    //     umidade dele pro E1 recem-seco (a ventoinha sopra pra baixo), e o E1 faz mais um ciclo.
     if (escolhido < 0) {
-      float maiorUmidade = -1;
       for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
         if (cicloIncompleto[i]) continue;  // esses so entram pela prioridade acima
+        if (travaTempoMaximo[i]) continue;  // encerrado pelo tempo maximo e o topo ainda nao secou
         const Sensor &topo = *sensorTopo[i];
-        bool quer = topo.ok && topo.umidadeOuPressao > limiteLigarUmidade &&
-                    topo.temperatura <= TEMPERATURA_RELIGAR_AUTO;
-        if (quer && !desligadoAgora[i] && topo.umidadeOuPressao > maiorUmidade) {
-          maiorUmidade = topo.umidadeOuPressao;
+        bool quer = topo.ok && topo.umidadeOuPressao > limiteLigarUmidade;
+        if (quer && !desligadoAgora[i]) {
           escolhido = i;
+          break;
         }
       }
     }
@@ -399,544 +567,41 @@ void controlarEstagios() {
       definirEstagio(escolhido, true);
       // Ciclo em andamento: se o ESP reiniciar (queda de energia) no meio, retoma com prioridade.
       // Fica marcado ate a base secar. So no automatico - o manual nunca grava nada.
+      // Ciclo retomado continua contando o tempo de antes; ciclo novo comeca do zero.
       if (!cicloIncompleto[escolhido]) {
         cicloIncompleto[escolhido] = true;
-        preferencias.putBool(CHAVE_CICLO_INCOMPLETO[escolhido], true);
+        segundosCiclo[escolhido] = 0;
+        cicloEsgotado[escolhido] = false;
+        salvarCiclo(escolhido);
       }
     }
   }
 
-  // 3) Aplica nas saidas
-  // A ventoinha tambem fica ligada durante a espera de um ciclo incompleto esfriar ate poder
-  // retomar (mesmo com os dois estagios desligados nesse intervalo) - ajuda a esfriar mais rapido
-  // e mantem o ar circulando em vez de parar tudo.
+  // 3) Potencia de cada estagio, tempo do ciclo e ventoinha (as saidas sao escritas no loop, por
+  //    aplicarSaidas)
+  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
+    atualizarPotencia(i, dtSeg);
+    if (estagioAquecendo[i]) {
+      float antes = segundosCiclo[i];
+      // limitado: depois de uma pausa (sem WiFi, OTA) o dtSeg vem grande e nao e tempo de ciclo
+      segundosCiclo[i] += min(dtSeg, 10.0f);
+      if ((uint32_t)(segundosCiclo[i] / INTERVALO_SALVAR_TEMPO_CICLO_S) !=
+          (uint32_t)(antes / INTERVALO_SALVAR_TEMPO_CICLO_S)) {
+        salvarCiclo(i);
+      }
+    }
+  }
   ventoinhaLigada = algumEstagioAquecendo() || algumCicloIncompleto();
-  aplicarSaidas();
 }
-
-// ============================================================================
-// Pagina web principal (HTML/CSS/JS fixo; os valores chegam via /dados e /historico)
-// ============================================================================
-
-const char* PAGINA_HTML =
-  "<!DOCTYPE html><html lang='pt'><head><meta charset='UTF-8'>"
-  "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
-  "<title>Secador - Sensores</title>"
-  "<style>"
-  "  :root { color-scheme: dark; }"
-  "  * { box-sizing: border-box; }"
-  "  body {"
-  "    margin: 0; min-height: 100vh;"
-  "    font-family: 'Segoe UI', Arial, sans-serif;"
-  "    background: linear-gradient(160deg, #101a2b 0%, #1b2c4a 100%);"
-  "    color: #eaf1ff;"
-  "  }"
-  "  .wrap { max-width: 1700px; margin: 0 auto; padding: 10px 16px 16px; }"
-  "  h1 { margin: 0 0 8px; font-size: 19px; font-weight: 600; text-align: center; color: #9fc4ff; }"
-  "  .secao-titulo { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.3px;"
-  "    color: #7e91b8; margin: 10px 4px 6px; }"
-  "  .hist-info { font-size: 12px; color: #5f7093; text-transform: none; letter-spacing: 0; font-weight: 400; }"
-  ""
-  /* --- Esquema fisico do secador (estatico, so pra mostrar a montagem) --- */
-  "  .esquema-card { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1);"
-  "    border-radius: 16px; padding: 14px; text-align: center; flex: 1; display: flex;"
-  "    flex-direction: column; align-items: stretch; justify-content: center; min-height: 0; }"
-  "  .esquema-card svg { width: 100%; max-width: 780px; height: auto; display: block; margin: 0 auto; }"
-  "  @keyframes girarVentoinha { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }"
-  "  @keyframes fluirAr { to { stroke-dashoffset: -32; } }"
-  "  .layout-duas-colunas { display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch; margin-top: 4px; }"
-  "  .coluna-esquema { flex: 0 1 400px; max-width: 420px; min-width: 240px; display: flex; flex-direction: column; }"
-  "  .coluna-sensores { flex: 1 1 600px; min-width: 300px; min-height: 520px; }"
-  ""
-  /* --- Legenda de cores e cartoes de estagio (saturacao + aquecendo), abaixo do esquema --- */
-  "  .legenda-cor { display: flex; gap: 18px; flex-wrap: wrap; justify-content: center;"
-  "    font-size: 15px; font-weight: 600; color: #c4d3ef; margin-top: 6px; }"
-  "  .legenda-cor span { display: inline-flex; align-items: center; gap: 7px; }"
-  "  .legenda-cor i { width: 13px; height: 13px; border-radius: 4px; display: inline-block; }"
-  "  .estagios-linha { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 64px; }"
-  "  .estagio-card { border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 16px 18px;"
-  "    background: rgba(255,255,255,0.04); }"
-  "  .estagio-card .cabecalho { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }"
-  "  .estagio-card .nome { font-size: 15px; font-weight: 700; }"
-  "  .estado-chip { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px;"
-  "    padding: 4px 11px; border-radius: 999px; background: rgba(255,255,255,0.06); white-space: nowrap;"
-  "    border: 1px solid rgba(255,255,255,0.12); color: #8ea2c7; }"
-  "  .estado-chip.aquecendo { color: #ff9a62; border-color: rgba(255,154,98,0.45); }"
-  "  .ciclo-pendente-chip { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px;"
-  "    padding: 3px 10px; border-radius: 999px; white-space: nowrap; color: #ff9a62;"
-  "    border: 1px solid rgba(255,154,98,0.45); background: rgba(255,154,98,0.12); }"
-  "  .barra-saturacao { height: 9px; border-radius: 999px; background: rgba(255,255,255,0.06);"
-  "    border: 1px solid rgba(255,255,255,0.12); overflow: hidden; }"
-  "  .barra-saturacao > i { display: block; height: 100%; border-radius: 999px;"
-  "    transition: width 1.1s ease, background 1.1s ease; }"
-  "  .estagio-card .valores { display: flex; justify-content: space-between; margin-top: 10px; font-size: 13.5px; color: #8ea2c7; }"
-  "  .estagio-card .valores b { color: #eaf1ff; font-weight: 700; font-size: 15px; }"
-  ""
-  /* --- Blocos por sensor: um cartao unico com cabecalho + valor + grafico de cada medida --- */
-  "  .sensores-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 18px; }"
-  "  .sensor-bloco {"
-  "    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12);"
-  "    border-left: 4px solid var(--cor, #62c4ff); border-radius: 14px; padding: 16px 18px;"
-  "  }"
-  "  .sensor-bloco-titulo {"
-  "    font-size: 15px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px;"
-  "    color: #eaf1ff; margin-bottom: 12px; display: flex; align-items: center; gap: 7px;"
-  "  }"
-  "  .sensor-bloco-titulo .pt { width: 8px; height: 8px; border-radius: 50%; }"
-  "  .metric-secao + .metric-secao { border-top: 1px solid rgba(255,255,255,0.08); margin-top: 12px; padding-top: 12px; }"
-  ""
-  /* --- Chips de ventoinha --- */
-  "  .chips-vent { display: flex; flex-wrap: wrap; gap: 10px; }"
-  "  .chip-vent {"
-  "    display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px;"
-  "    font-size: 15px; font-weight: 700; border: 1px solid rgba(255,255,255,0.1);"
-  "  }"
-  "  .chip-vent .pt { width: 8px; height: 8px; border-radius: 50%; }"
-  "  .chip-vent.on { background: rgba(74,222,128,0.12); color: #4ade80; }"
-  "  .chip-vent.on .pt { background: #4ade80; box-shadow: 0 0 6px #4ade80; }"
-  "  .chip-vent.off { background: rgba(95,112,147,0.12); color: #8496b8; }"
-  "  .chip-vent.off .pt { background: #5f7093; }"
-  "  button.chip-vent {"
-  "    font-family: inherit; cursor: pointer; transition: transform .1s ease;"
-  "  }"
-  "  button.chip-vent:hover { transform: translateY(-1px); }"
-  "  button.chip-vent:active { transform: translateY(0); }"
-  "  button.chip-vent:disabled { opacity: .4; cursor: not-allowed; }"
-  ""
-  /* --- Formulario de limites de controle --- */
-  "  .limites-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; }"
-  "  .limites-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 700; color: #8ea2c7; }"
-  "  .limites-form .campo { display: flex; align-items: center; gap: 8px; }"
-  "  .limites-form input {"
-  "    width: 90px; padding: 10px 12px; border-radius: 10px; font-size: 16px; font-weight: 700;"
-  "    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.15); color: #eaf1ff;"
-  "  }"
-  "  .limites-form input:disabled { opacity: .5; cursor: not-allowed; }"
-  ""
-  /* --- Faixa de controles compacta no topo (modo, estagios e ventoinhas lado a lado; limites embaixo) --- */
-  "  .controles-topo { background: rgba(255,255,255,0.03); border-radius: 10px; padding: 6px 12px 6px;"
-  "    margin-bottom: 4px; position: relative; }"
-  "  .controles-divisor { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.08); }"
-  "  .controles-linha { display: flex; flex-wrap: wrap; }"
-  "  .controle-col { flex: 1; min-width: 160px; padding: 0 16px; }"
-  "  .controle-col:first-child { padding-left: 0; }"
-  "  .modo-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }"
-  "  .controles-topo .secao-titulo { font-size: 13px; margin: 4px 4px 5px; }"
-  "  .controles-topo .chips-vent { gap: 7px; }"
-  "  .controles-topo .chip-vent { padding: 6px 13px; font-size: 14px; gap: 6px; }"
-  "  .controles-topo .limites-form { gap: 10px; }"
-  "  .controles-topo .limites-form label { font-size: 13px; gap: 4px; }"
-  "  .controles-topo .limites-form input { width: 68px; padding: 6px 9px; font-size: 15px; }"
-  ""
-  /* --- Secao de tendencia dentro do sensor-bloco (numero + grafico + min/med/max) --- */
-  "  .metric-secao .cabecalho { display: flex; justify-content: space-between; align-items: center; gap: 8px; }"
-  "  .metric-secao .titulo { font-size: 14px; color: #c4d3ef; font-weight: 700; display: flex; align-items: center; gap: 6px; }"
-  "  .metric-secao .periodo { font-size: 11px; font-weight: 600; color: #5f7093; white-space: nowrap; }"
-  "  .metric-secao .valor-grande { font-size: 25px; font-weight: 700; color: var(--cor2, #62c4ff); margin: 5px 0 7px; }"
-  "  .metric-secao .valor-grande.off { font-size: 15px; font-weight: 600; font-style: italic; color: #5f7093; }"
-  "  .metric-secao canvas { width: 100%; height: 64px; display: block; }"
-  "  .metric-secao .stats { display: flex; gap: 12px; margin-top: 9px; font-size: 12px; font-weight: 600; color: #8ea2c7; }"
-  "  .metric-secao .stats span { display: flex; align-items: center; gap: 3px; }"
-  "  .metric-secao .stats .dot { width: 6px; height: 6px; border-radius: 50%; }"
-  ""
-  "  .infobar {"
-  "    margin-top: 24px; display: flex; flex-wrap: wrap; justify-content: center; gap: 24px;"
-  "    font-size: 16px; font-weight: 600; color: #7e91b8; background: rgba(255,255,255,0.04); border-radius: 12px;"
-  "    padding: 14px 20px; border: 1px solid rgba(255,255,255,0.08);"
-  "  }"
-  "  .infobar span { display: flex; align-items: center; gap: 8px; }"
-  "  .infobar b { color: #c4d3ef; font-weight: 600; }"
-  "  .ota { text-align: center; margin-top: 14px; }"
-  "  .ota a {"
-  "    color: #eaf1ff; font-size: 16px; font-weight: 600; text-decoration: none;"
-  "    background: linear-gradient(135deg, #3b82f6, #7c3aed); padding: 11px 22px; border-radius: 10px;"
-  "    display: inline-flex; align-items: center; gap: 8px; box-shadow: 0 8px 20px rgba(59,130,246,0.35);"
-  "  }"
-  "</style></head><body>"
-  "<div class='wrap'>"
-  "  <h1>&#127808; Monitoramento do Secador</h1>"
-  "  <div class='controles-topo'>"
-  "  <div class='controles-divisor' style='left:33.333%'></div>"
-  "  <div class='controles-divisor' style='left:66.666%'></div>"
-  "  <div class='controles-linha'>"
-  "    <div class='controle-col'>"
-  "      <div class='secao-titulo'>&#9881;&#65039; Modo de Operacao</div>"
-  "      <div class='modo-linha'>"
-  "        <div class='chips-vent' id='modo'></div>"
-  "        <button class='chip-vent on' id='btnSalvarLimites' onclick='salvarLimites()'>&#128190; Salvar</button>"
-  "      </div>"
-  "    </div>"
-  "    <div class='controle-col'>"
-  "      <div class='secao-titulo'>&#128293; Estagios de Aquecimento</div>"
-  "      <div class='chips-vent' id='estagios'></div>"
-  "    </div>"
-  "    <div class='controle-col'>"
-  "      <div class='secao-titulo'>&#128168; Ventoinhas</div>"
-  "      <div class='chips-vent' id='ventoinhas'></div>"
-  "    </div>"
-  "  </div>"
-  "  <div class='secao-titulo'>&#127919; Limites de Controle <span class='hist-info' id='limitesInfo'></span></div>"
-  "  <div class='limites-form'>"
-  "    <label>Umidade p/ LIGAR (topo)"
-  "      <span class='campo'><input type='number' id='limLigar' min='0' max='100' step='1'> %</span></label>"
-  "    <label>Umidade p/ DESLIGAR (base)"
-  "      <span class='campo'><input type='number' id='limDesligar' min='0' max='100' step='1'> %</span></label>"
-  "    <label>Temperatura maxima (so no modo manual - automatico usa 85/75 fixo)"
-  "      <span class='campo'><input type='number' id='limTemp' min='0' max='125' step='1'> C</span></label>"
-  "  </div>"
-  "  </div>"
-  "  <div class='layout-duas-colunas'>"
-  "  <div class='coluna-esquema'>"
-  "  <div class='secao-titulo'>&#128208; Esquema da Montagem</div>"
-  "  <div class='esquema-card'>"
-  "    <svg viewBox='0 0 410 420' xmlns='http://www.w3.org/2000/svg'>"
-  "      <defs>"
-  "        <clipPath id='clipZonaE2'><rect x='45' y='16' width='150' height='179' rx='12'/></clipPath>"
-  "        <clipPath id='clipZonaE1'><rect x='45' y='205' width='150' height='201' rx='12'/></clipPath>"
-  "      </defs>"
-  "      <ellipse cx='120' cy='16' rx='75' ry='14' fill='#1b2c4a' stroke='#2b3a52' stroke-width='2'/>"
-  "      <rect x='45' y='16' width='150' height='179' rx='12' fill='#1b2c4a' stroke='#2b3a52' stroke-width='2'/>"
-  "      <g clip-path='url(#clipZonaE2)'><rect id='saturacaoE2' x='45' y='195' width='150' height='0' fill='#4fa8e8' opacity='0.55'/></g>"
-  "      <rect x='45' y='16' width='150' height='179' rx='12' fill='none' stroke='#2b3a52' stroke-width='2'/>"
-  "      <line x1='45' y1='195' x2='195' y2='195' stroke='#eaf1ff' stroke-width='2' opacity='0.9'/>"
-  "      <line id='fluxoSuperior' x1='120' y1='38' x2='120' y2='158' stroke='#8ea2c7' stroke-width='2.5' stroke-dasharray='5 8' stroke-linecap='round' opacity='0'/>"
-  "      <line id='fluxoInferior' x1='120' y1='228' x2='120' y2='378' stroke='#8ea2c7' stroke-width='2.5' stroke-dasharray='5 8' stroke-linecap='round' opacity='0'/>"
-  "      <g id='grupoVentoinha' style='transform-origin: 120px 195px;'>"
-  "      <circle cx='120' cy='195' r='22' fill='#1b2c4a' stroke='#eaf1ff' stroke-width='2.5'/>"
-  "      <circle cx='120' cy='195' r='5' fill='#eaf1ff'/>"
-  "      <line x1='120' y1='177' x2='120' y2='186' stroke='#eaf1ff' stroke-width='3'/>"
-  "      <line x1='120' y1='204' x2='120' y2='213' stroke='#eaf1ff' stroke-width='3'/>"
-  "      <line x1='102' y1='195' x2='111' y2='195' stroke='#eaf1ff' stroke-width='3'/>"
-  "      <line x1='129' y1='195' x2='138' y2='195' stroke='#eaf1ff' stroke-width='3'/>"
-  "      </g>"
-  "      <rect id='brasaE2' x='64' y='163' width='112' height='8' rx='4' fill='#8ea2c7'/>"
-  "      <rect x='45' y='205' width='150' height='201' rx='12' fill='#1b2c4a' stroke='#2b3a52' stroke-width='2'/>"
-  "      <g clip-path='url(#clipZonaE1)'><rect id='saturacaoE1' x='45' y='406' width='150' height='0' fill='#4fa8e8' opacity='0.55'/></g>"
-  "      <rect x='45' y='205' width='150' height='201' rx='12' fill='none' stroke='#2b3a52' stroke-width='2'/>"
-  "      <rect id='brasaE1' x='64' y='382' width='112' height='8' rx='4' fill='#8ea2c7'/>"
-  "      <ellipse cx='120' cy='406' rx='75' ry='14' fill='#1b2c4a' stroke='#2b3a52' stroke-width='2'/>"
-  "      <text x='120' y='101' text-anchor='middle' font-size='15' font-weight='700' fill='#eaf1ff'>Estagio 2</text>"
-  "      <text x='120' y='301' text-anchor='middle' font-size='15' font-weight='700' fill='#eaf1ff'>Estagio 1</text>"
-  "      <circle cx='120' cy='4' r='5' fill='#a78bfa'/><line x1='120' y1='4' x2='200' y2='8' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='12' font-size='17' font-weight='400' fill='#eaf1ff'>Ambiente - BMP180</text>"
-  "      <circle cx='120' cy='61' r='5' fill='#4ade80'/><line x1='120' y1='61' x2='200' y2='65' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='69' font-size='17' font-weight='400' fill='#eaf1ff'>Estagio 2 - Topo</text>"
-  "      <circle cx='120' cy='150' r='5' fill='#4ade80'/><line x1='120' y1='150' x2='200' y2='154' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='158' font-size='17' font-weight='400' fill='#eaf1ff'>Estagio 2 - Base</text>"
-  "      <circle cx='138' cy='195' r='5' fill='#fbbf24'/><line x1='138' y1='195' x2='200' y2='199' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='203' font-size='17' font-weight='400' fill='#eaf1ff'>Ventoinha</text>"
-  "      <circle cx='120' cy='255' r='5' fill='#4ade80'/><line x1='120' y1='255' x2='200' y2='259' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='263' font-size='17' font-weight='400' fill='#eaf1ff'>Estagio 1 - Topo</text>"
-  "      <circle cx='120' cy='356' r='5' fill='#4ade80'/><line x1='120' y1='356' x2='200' y2='360' stroke='#8ea2c7' stroke-width='1.5'/>"
-  "      <text x='204' y='364' font-size='17' font-weight='400' fill='#eaf1ff'>Estagio 1 - Base</text>"
-  "    </svg>"
-  "    <div class='legenda-cor'>"
-  "      <span><i style='background:#4fa8e8'></i>Silica seca</span>"
-  "      <span><i style='background:#e8709f'></i>Silica saturada</span>"
-  "      <span><i style='background:#ff9a62'></i>Aquecendo</span>"
-  "    </div>"
-  "    <div class='estagios-linha'>"
-  "      <div class='estagio-card'>"
-  "        <div class='cabecalho'><span class='nome'>Estagio 1</span><span class='estado-chip' id='chipE1'>--</span>"
-  "          <span class='ciclo-pendente-chip' id='pendenteE1' hidden>ciclo pendente</span></div>"
-  "        <div class='barra-saturacao'><i id='barraE1' style='width:0%;background:#4fa8e8'></i></div>"
-  "        <div class='valores'><span>Saturacao</span><b id='valorSatE1'>--%</b></div>"
-  "      </div>"
-  "      <div class='estagio-card'>"
-  "        <div class='cabecalho'><span class='nome'>Estagio 2</span><span class='estado-chip' id='chipE2'>--</span>"
-  "          <span class='ciclo-pendente-chip' id='pendenteE2' hidden>ciclo pendente</span></div>"
-  "        <div class='barra-saturacao'><i id='barraE2' style='width:0%;background:#4fa8e8'></i></div>"
-  "        <div class='valores'><span>Saturacao</span><b id='valorSatE2'>--%</b></div>"
-  "      </div>"
-  "    </div>"
-  "  </div>"
-  "  </div>"
-  "  <div class='coluna-sensores'>"
-  "  <div class='secao-titulo'>&#127777; Sensores <span class='hist-info' id='histInfo'></span></div>"
-  "  <div class='sensores-grid' id='sensoresGrid'></div>"
-  "  </div>"
-  "  </div>"
-  "  <div class='infobar'>"
-  "    <span>&#127760; IP: <b id='ip'>--</b></span>"
-  "    <span>&#128246; Sinal: <b id='rssi'>--</b></span>"
-  "    <span>&#9200; Ligado ha: <b id='uptime'>--</b></span>"
-  "  </div>"
-  "  <div class='ota'>"
-  "    <a href='/update'>&#11014;&#65039; Atualizar firmware (OTA)</a>"
-  "    &nbsp;&middot;&nbsp;"
-  "    <a href='/historico.csv'>&#128190; Exportar historico (CSV)</a>"
-  "  </div>"
-  "</div>"
-  "<script>"
-  // Sem isso, uma unica requisicao emperrada trava o ciclo de atualizacao pra sempre (fetch nao tem timeout por padrao).
-  "async function fetchComTimeout(url, ms) {"
-  "  const controle = new AbortController();"
-  "  const id = setTimeout(() => controle.abort(), ms);"
-  "  try {"
-  "    return await fetch(url, { signal: controle.signal });"
-  "  } finally {"
-  "    clearTimeout(id);"
-  "  }"
-  "}"
-  "const CORES = { sht40: '#ff9a62', bmp: '#a78bfa' };"
-  "function corTipo(tipo) { return tipo === 'BMP180' ? CORES.bmp : CORES.sht40; }"
-  ""
-  "function chipStatusHTML(nome, ativo, rotuloOn, rotuloOff, onclick) {"
-  "  const tag = onclick ? 'button' : 'div';"
-  "  const clique = onclick ? `onclick='${onclick}'` : '';"
-  "  return `<${tag} class='chip-vent ${ativo ? 'on' : 'off'}' ${clique}>"
-  "    <span class='pt'></span>${nome}: ${ativo ? rotuloOn : rotuloOff}</${tag}>`;"
-  "}"
-  "function chipModoHTML(manual) {"
-  "  return `<button class='chip-vent ${manual ? 'on' : 'off'}' onclick='toggleModo(${manual})'>"
-  "    <span class='pt'></span>Modo: ${manual ? 'MANUAL' : 'AUTOMATICO'} (clique pra trocar)</button>`;"
-  "}"
-  "async function toggleModo(manualAtual) {"
-  "  try {"
-  "    editandoLimites = false;"
-  "    await fetchComTimeout('/modo?manual=' + (manualAtual ? 0 : 1), 4000);"
-  "    atualizar();"
-  "  } catch (e) {}"
-  "}"
-  "let editandoLimites = false;"
-  "['limLigar', 'limDesligar', 'limTemp'].forEach(id =>"
-  "  document.getElementById(id).addEventListener('input', () => { editandoLimites = true; }));"
-  "function atualizarLimites(d) {"
-  "  const ids = ['limLigar', 'limDesligar', 'limTemp'];"
-  "  ids.forEach(id => { document.getElementById(id).disabled = !d.modoManual; });"
-  "  document.getElementById('btnSalvarLimites').disabled = !d.modoManual;"
-  "  document.getElementById('limitesInfo').textContent ="
-  "    d.modoManual ? '(editavel - modo manual)' : '(troque pra modo manual pra editar)';"
-  "  if (!editandoLimites) {"
-  "    document.getElementById('limLigar').value = d.limites.ligar;"
-  "    document.getElementById('limDesligar').value = d.limites.desligar;"
-  "    document.getElementById('limTemp').value = d.limites.temp;"
-  "  }"
-  "}"
-  "async function salvarLimites() {"
-  "  const ligar = document.getElementById('limLigar').value;"
-  "  const desligar = document.getElementById('limDesligar').value;"
-  "  const temp = document.getElementById('limTemp').value;"
-  "  try {"
-  "    const r = await fetchComTimeout(`/limites?ligar=${ligar}&desligar=${desligar}&temp=${temp}`, 4000);"
-  "    if (!r.ok) { alert(await r.text()); return; }"
-  "    editandoLimites = false;"
-  "    atualizar();"
-  "  } catch (e) { alert('sem conexao com o ESP32'); }"
-  "}"
-  "async function toggleSaidaManual(id, estadoAtual) {"
-  "  try {"
-  "    await fetchComTimeout('/saida-manual?id=' + id + '&estado=' + (estadoAtual ? 0 : 1), 4000);"
-  "    atualizar();"
-  "  } catch (e) {}"
-  "}"
-  ""
-  "let ultimoDados = null, ultimoHistorico = null;"
-  ""
-  "function sensoresCombinados(d) {"
-  "  return d.extras.map(s => ({ nome: s.nome, tipo: s.tipo, ok: s.ok, valor1: s.valor1, valor2: s.valor2 }));"
-  "}"
-  ""
-  "function desenharSparkline(canvas, dados, cor) {"
-  "  const w = canvas.width = canvas.clientWidth;"
-  "  const h = canvas.height = 64;"
-  "  const ctx = canvas.getContext('2d');"
-  "  ctx.clearRect(0, 0, w, h);"
-  "  if (dados.length < 2) {"
-  "    ctx.fillStyle = '#5f7093'; ctx.font = '11px Arial'; ctx.textAlign = 'center';"
-  "    ctx.fillText('aguardando mais pontos...', w / 2, h / 2);"
-  "    return;"
-  "  }"
-  "  const min = Math.min(...dados), max = Math.max(...dados);"
-  "  const margem = (max - min) * 0.15 || 1;"
-  "  const minY = min - margem, maxY = max + margem;"
-  "  const passoX = w / (dados.length - 1);"
-  "  ctx.beginPath();"
-  "  dados.forEach((v, i) => {"
-  "    const x = i * passoX;"
-  "    const y = h - ((v - minY) / (maxY - minY)) * h;"
-  "    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);"
-  "  });"
-  "  ctx.strokeStyle = cor; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.stroke();"
-  "  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();"
-  "  const grad = ctx.createLinearGradient(0, 0, 0, h);"
-  "  grad.addColorStop(0, cor + '99'); grad.addColorStop(1, cor + '05');"
-  "  ctx.fillStyle = grad; ctx.fill();"
-  "}"
-  "function metricCardHTML(id, titulo, icone, unidade, cor, corMin, corMax, valorTxt, ok, serie) {"
-  "  let statsHtml = '';"
-  "  if (serie && serie.length) {"
-  "    const min = Math.min(...serie), max = Math.max(...serie);"
-  "    const med = serie.reduce((a, b) => a + b, 0) / serie.length;"
-  "    statsHtml = `<div class='stats'>"
-  "      <span><span class='dot' style='background:${corMin}'></span>Min ${min.toFixed(1)}${unidade}</span>"
-  "      <span><span class='dot' style='background:#4ade80'></span>Med ${med.toFixed(1)}${unidade}</span>"
-  "      <span><span class='dot' style='background:${corMax}'></span>Max ${max.toFixed(1)}${unidade}</span>"
-  "    </div>`;"
-  "  }"
-  "  return `<div class='metric-secao' style='--cor2:${cor}'>"
-  "    <div class='cabecalho'><span class='titulo'>${icone} ${titulo}</span>"
-  "      <span class='periodo'>ultimos ${(serie || []).length} pts</span></div>"
-  "    <div class='valor-grande ${ok ? '' : 'off'}' id='${id}_valor'>${ok ? valorTxt : 'sem sensor'}</div>"
-  "    <canvas id='${id}'></canvas>"
-  "    ${statsHtml}"
-  "  </div>`;"
-  "}"
-  ""
-  "function sensorBlocoHTML(s, idx, serie) {"
-  "  const cor = corTipo(s.tipo);"
-  "  const cor2 = s.tipo === 'BMP180' ? '#a78bfa' : '#62c4ff';"
-  "  const rotulo2 = s.tipo === 'BMP180' ? 'Pressao' : 'Umidade';"
-  "  const unidade2 = s.tipo === 'BMP180' ? ' Pa' : ' %';"
-  "  const min2 = s.tipo === 'BMP180' ? 90000 : 0, max2 = s.tipo === 'BMP180' ? 110000 : 100;"
-  "  const somenteTemp = s.tipo === 'LM35';"
-  "  const idT = 'graf_' + idx + '_t', idU = 'graf_' + idx + '_u';"
-  ""
-  "  const cardTemp = metricCardHTML(idT, 'Temperatura', '&#127777;', ' C', cor,"
-  "    '#22d3ee', '#f87171', s.valor1.toFixed(1) + ' C', s.ok, serie.valor1);"
-  "  const cardUmid = somenteTemp ? '' : metricCardHTML(idU, rotulo2, s.tipo === 'BMP180' ? '&#127788;' : '&#128167;', unidade2, cor2,"
-  "    '#e2e8f0', '#a78bfa', s.valor2.toFixed(s.tipo === 'BMP180' ? 0 : 1) + unidade2, s.ok, serie.valor2);"
-  ""
-  "  return `<div class='sensor-bloco' style='--cor:${cor}'>"
-  "    <div class='sensor-bloco-titulo'><span class='pt' style='background:${cor}'></span>${s.nome}</div>"
-  "    ${cardTemp}${cardUmid}"
-  "  </div>`;"
-  "}"
-  ""
-  "function renderSensores() {"
-  "  if (!ultimoDados) return;"
-  "  const sensores = sensoresCombinados(ultimoDados);"
-  "  const series = (ultimoHistorico && ultimoHistorico.series) || [];"
-  "  const html = sensores.map((s, idx) => sensorBlocoHTML(s, idx, series[idx] || { valor1: [], valor2: [] })).join('');"
-  "  document.getElementById('sensoresGrid').innerHTML = html;"
-  "  const manual = ultimoDados.modoManual;"
-  "  document.getElementById('modo').innerHTML = chipModoHTML(manual);"
-  "  atualizarLimites(ultimoDados);"
-  "  document.getElementById('ventoinhas').innerHTML ="
-  "    ultimoDados.ventoinhas.map((v, i) => chipStatusHTML(v.nome, v.ligada, 'LIGADA', 'desligada',"
-  "      (manual || i === 1) ? `toggleSaidaManual(${i === 0 ? 2 : 3}, ${v.ligada})` : null)).join('');"
-  "  document.getElementById('estagios').innerHTML ="
-  "    ultimoDados.estagios.map((e, i) => chipStatusHTML(e.nome, e.aquecendo, 'AQUECENDO', 'ocioso',"
-  "      manual ? `toggleSaidaManual(${i}, ${e.aquecendo})` : null)).join('');"
-  "  sensores.forEach((s, idx) => {"
-  "    const serie = series[idx] || { valor1: [], valor2: [] };"
-  "    const cor = corTipo(s.tipo);"
-  "    const cor2 = s.tipo === 'BMP180' ? '#a78bfa' : '#62c4ff';"
-  "    const ct = document.getElementById('graf_' + idx + '_t');"
-  "    const cu = document.getElementById('graf_' + idx + '_u');"
-  "    if (ct) desenharSparkline(ct, serie.valor1 || [], cor);"
-  "    if (cu) desenharSparkline(cu, serie.valor2 || [], cor2);"
-  "    const unidade2 = s.tipo === 'BMP180' ? ' Pa' : ' %';"
-  "    if (s.ok) animarValor('graf_' + idx + '_t_valor', s.valor1, ' C', 1);"
-  "    if (s.ok && s.tipo !== 'LM35') animarValor('graf_' + idx + '_u_valor', s.valor2, unidade2, s.tipo === 'BMP180' ? 0 : 1);"
-  "  });"
-  "  const ventoinhaLigada = ultimoDados.ventoinhas[0] && ultimoDados.ventoinhas[0].ligada;"
-  "  document.getElementById('grupoVentoinha').style.animation = ventoinhaLigada ? 'girarVentoinha 1.1s linear infinite' : 'none';"
-  "  ['fluxoSuperior', 'fluxoInferior'].forEach(id => {"
-  "    const el = document.getElementById(id);"
-  "    el.style.opacity = ventoinhaLigada ? '0.7' : '0';"
-  "    el.style.animation = ventoinhaLigada ? 'fluirAr 0.8s linear infinite' : 'none';"
-  "  });"
-  "  const pendentes = ultimoDados.cicloIncompleto || [false, false];"
-  "  document.getElementById('pendenteE1').hidden = !pendentes[0];"
-  "  document.getElementById('pendenteE2').hidden = !pendentes[1];"
-  "  atualizarEstagio('E2', sensores.find(s => s.nome === 'Estagio 2 - Base'),"
-  "    ultimoDados.estagios[1] && ultimoDados.estagios[1].aquecendo, ultimoDados.estagios[1] && ultimoDados.estagios[1].desdeSeg,"
-  "    'saturacaoE2', 195, 179, 'brasaE2');"
-  "  atualizarEstagio('E1', sensores.find(s => s.nome === 'Estagio 1 - Base'),"
-  "    ultimoDados.estagios[0] && ultimoDados.estagios[0].aquecendo, ultimoDados.estagios[0] && ultimoDados.estagios[0].desdeSeg,"
-  "    'saturacaoE1', 406, 201, 'brasaE1');"
-  "}"
-  ""
-  "const ultimosValores = {};"
-  "function animarValor(elId, valorNovo, sufixo, casas) {"
-  "  const el = document.getElementById(elId);"
-  "  if (!el) return;"
-  "  const valorAntigo = elId in ultimosValores ? ultimosValores[elId] : valorNovo;"
-  "  ultimosValores[elId] = valorNovo;"
-  "  if (valorAntigo === valorNovo) { el.textContent = valorNovo.toFixed(casas) + sufixo; return; }"
-  "  const inicio = performance.now(), duracao = 500;"
-  "  function passo(agora) {"
-  "    const t = Math.min(1, (agora - inicio) / duracao);"
-  "    el.textContent = (valorAntigo + (valorNovo - valorAntigo) * t).toFixed(casas) + sufixo;"
-  "    if (t < 1) requestAnimationFrame(passo);"
-  "  }"
-  "  requestAnimationFrame(passo);"
-  "}"
-  ""
-  "function corSaturacao(pct) {"
-  "  const seco = [79, 168, 232], saturado = [232, 112, 159];"
-  "  const t = Math.max(0, Math.min(1, pct / 100));"
-  "  const c = seco.map((v, i) => Math.round(v + (saturado[i] - v) * t));"
-  "  return `rgb(${c[0]},${c[1]},${c[2]})`;"
-  "}"
-  ""
-  "function formatarDuracao(segundos) {"
-  "  if (segundos < 60) return segundos + 's';"
-  "  if (segundos < 3600) return Math.floor(segundos / 60) + 'min';"
-  "  return (segundos / 3600).toFixed(1) + 'h';"
-  "}"
-  "function atualizarEstagio(prefixo, sensorBase, aquecendo, desdeSeg, idFill, baseY, alturaMax, idBrasa) {"
-  "  const chip = document.getElementById('chip' + prefixo);"
-  "  const barra = document.getElementById('barra' + prefixo);"
-  "  const fillEl = document.getElementById(idFill);"
-  "  const brasaEl = document.getElementById(idBrasa);"
-  "  brasaEl.setAttribute('fill', aquecendo ? '#ff9a62' : '#8ea2c7');"
-  "  if (!sensorBase || !sensorBase.ok) {"
-  "    chip.textContent = 'sem leitura'; chip.className = 'estado-chip';"
-  "    animarValor('valorSat' + prefixo, 0, '%', 0);"
-  "    barra.style.width = '0%'; fillEl.setAttribute('height', 0);"
-  "    return;"
-  "  }"
-  "  const pct = Math.max(0, Math.min(100, sensorBase.valor2));"
-  "  const cor = corSaturacao(pct);"
-  "  const desde = desdeSeg != null ? ' (ha ' + formatarDuracao(desdeSeg) + ')' : '';"
-  "  chip.textContent = (aquecendo ? 'aquecendo' : 'ocioso') + desde;"
-  "  chip.className = 'estado-chip' + (aquecendo ? ' aquecendo' : '');"
-  "  barra.style.width = pct.toFixed(0) + '%';"
-  "  barra.style.background = cor;"
-  "  animarValor('valorSat' + prefixo, pct, '%', 0);"
-  "  const alturaFill = (pct / 100) * alturaMax;"
-  "  fillEl.setAttribute('y', baseY - alturaFill);"
-  "  fillEl.setAttribute('height', alturaFill);"
-  "  fillEl.setAttribute('fill', cor);"
-  "}"
-  ""
-  "async function atualizar() {"
-  "  try {"
-  "    const r = await fetchComTimeout('/dados', 4000);"
-  "    const d = await r.json();"
-  "    ultimoDados = d;"
-  "    document.getElementById('ip').textContent = d.ip;"
-  "    document.getElementById('rssi').textContent = d.rssi + ' dBm';"
-  "    document.getElementById('uptime').textContent = d.uptime + ' s';"
-  "    renderSensores();"
-  "  } catch (e) {}"
-  "  setTimeout(atualizar, 2000);"
-  "}"
-  "async function atualizarHistorico() {"
-  "  try {"
-  "    const r = await fetchComTimeout('/historico', 8000);"
-  "    const h = await r.json();"
-  "    ultimoHistorico = h;"
-  "    const pontos = (h.series[0] && h.series[0].valor1.length) || 0;"
-  "    document.getElementById('histInfo').textContent = pontos + ' pontos, a cada ' + h.intervaloSeg + 's';"
-  "    renderSensores();"
-  "  } catch (e) {}"
-  "  setTimeout(atualizarHistorico, 15000);"
-  "}"
-  "atualizar();"
-  "setTimeout(atualizarHistorico, 1000);"
-  "window.addEventListener('resize', renderSensores);"
-  "</script>"
-  "</body></html>";
 
 // ============================================================================
 // Rotas da pagina
 // ============================================================================
 
+// Pagina principal: include/pagina_web.h (mesmo visual do painel Modbus). send_P manda direto da
+// flash em pedacos - a pagina tem ~120 KB e nao cabe bem copiada inteira pra RAM.
 void handleRaiz() {
-  server.send(200, "text/html", PAGINA_HTML);
+  server.send_P(200, "text/html", PAGINA_HTML);
 }
 
 const char* boolJson(bool valor) {
@@ -952,12 +617,12 @@ const char* nomeTipoSensor(const Sensor &s) {
 // GET /dados - estado atual em JSON (as chaves sao o contrato com o JavaScript da pagina).
 // Sensor sem leitura valida vai com 0, pois NaN nao e JSON valido.
 void handleDados() {
-  char json[1500];
+  char json[2048];
   int pos = 0;
 
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "{\"modoManual\":%s,\"limites\":{\"ligar\":%.1f,\"desligar\":%.1f,\"temp\":%.1f},\"extras\":[",
-    boolJson(modoManual), limiteLigarUmidade, limiteDesligarUmidade, temperaturaMaximaManual);
+    "{\"modoManual\":%s,\"limites\":{\"ligar\":%.1f,\"desligar\":%.1f,\"temp\":%.1f,\"alvo\":%.1f},\"extras\":[",
+    boolJson(modoManual), limiteLigarUmidade, limiteDesligarUmidade, temperaturaMaximaManual, temperaturaAlvo);
   for (int i = 0; i < TOTAL_SENSORES; i++) {
     const Sensor &s = sensores[i];
     pos += snprintf(json + pos, sizeof(json) - pos,
@@ -972,52 +637,83 @@ void handleDados() {
     "\"ventoinhas\":[{\"nome\":\"Ventoinha 1\",\"ligada\":%s},{\"nome\":\"Ventoinha 2\",\"ligada\":%s}],",
     boolJson(ventoinhaLigada), boolJson(ventoinha2Ligada));
 
-  pos += snprintf(json + pos, sizeof(json) - pos,
-    "\"estagios\":[{\"nome\":\"Estagio 1\",\"aquecendo\":%s,\"desdeSeg\":%lu},"
-    "{\"nome\":\"Estagio 2\",\"aquecendo\":%s,\"desdeSeg\":%lu}],",
-    boolJson(estagioAquecendo[0]), (millis() - ultimaMudancaEstagioMs[0]) / 1000,
-    boolJson(estagioAquecendo[1]), (millis() - ultimaMudancaEstagioMs[1]) / 1000);
+  // potencia: % da janela em que a resistencia fica ligada agora (0 se emergencia ou sem leitura).
+  // tempoCicloSeg: tempo do ciclo em andamento (sobrevive a reboot); esgotado: ultimo ciclo
+  // encerrado pelo tempo maximo.
+  pos += snprintf(json + pos, sizeof(json) - pos, "\"estagios\":[");
+  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
+    pos += snprintf(json + pos, sizeof(json) - pos,
+      "%s{\"nome\":\"Estagio %d\",\"aquecendo\":%s,\"desdeSeg\":%lu,\"potencia\":%d,\"emergencia\":%s,"
+      "\"tempoCicloSeg\":%lu,\"esgotado\":%s}",
+      (i > 0 ? "," : ""), i + 1, boolJson(estagioAquecendo[i]), (millis() - ultimaMudancaEstagioMs[i]) / 1000,
+      estagioAquecendo[i] ? (int)(potencia[i] * 100 + 0.5f) : 0, boolJson(emergencia[i]),
+      (unsigned long)segundosCiclo[i], boolJson(cicloEsgotado[i]));
+  }
+  pos += snprintf(json + pos, sizeof(json) - pos, "],");
 
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "\"cicloIncompleto\":[%s,%s],",
-    boolJson(cicloIncompleto[0]), boolJson(cicloIncompleto[1]));
+    "\"cicloIncompleto\":[%s,%s],\"ciclos\":%lu,",
+    boolJson(cicloIncompleto[0]), boolJson(cicloIncompleto[1]), (unsigned long)ciclosRegeneracao);
+
+  // Referencias do controle: a pagina desenha o termometro, as linhas dos graficos e o anel de
+  // ciclos com elas (nao com valores fixos no HTML). tempReliga = alvo, tempCorte = emergencia.
+  pos += snprintf(json + pos, sizeof(json) - pos,
+    "\"referencias\":{\"tempCorte\":%.1f,\"tempReliga\":%.1f,\"ciclosMaximos\":%d,\"tempoMaximoCicloSeg\":%lu},",
+    TEMPERATURA_EMERGENCIA, temperaturaAlvo, CICLOS_MAXIMOS_SILICA, (unsigned long)TEMPO_MAXIMO_CICLO_S);
 
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "\"ip\":\"%s\",\"rssi\":%d,\"uptime\":%lu}",
-    WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() / 1000);
+    "\"ip\":\"%s\",\"rssi\":%d,\"uptime\":%lu,\"reinicio\":\"%s\",\"compilado\":\"%s %s\"}",
+    WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() / 1000, motivoReinicio,
+    __DATE__, __TIME__);  // data/hora da compilacao: mostra na pagina qual firmware esta gravado
 
   server.send(200, "application/json", json);
 }
 
 // GET /historico - series de temperatura e umidade/pressao de cada sensor, para os graficos.
+// Com o historico cheio (360 pontos x 6 sensores) o JSON passa de 25 KB, entao ele vai em pedacos
+// de ate 1 KB em vez de montado inteiro num buffer.
+static char blocoHistorico[1024];
+static int posBlocoHistorico = 0;
+
+void escreverHistorico(const char* formato, ...) {
+  if (posBlocoHistorico > (int)sizeof(blocoHistorico) - 128) {
+    server.sendContent(blocoHistorico, posBlocoHistorico);
+    posBlocoHistorico = 0;
+  }
+  int livre = sizeof(blocoHistorico) - posBlocoHistorico;
+  va_list args;
+  va_start(args, formato);
+  int n = vsnprintf(blocoHistorico + posBlocoHistorico, livre, formato, args);
+  va_end(args);
+  if (n > 0) posBlocoHistorico += (n < livre ? n : livre - 1);
+}
+
 void handleHistorico() {
-  static char json[9000];
-  int pos = 0;
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  posBlocoHistorico = 0;
 
-  pos += snprintf(json + pos, sizeof(json) - pos,
-    "{\"intervaloSeg\":%d,\"series\":[", HIST_INTERVALO_MS / 1000);
-
+  escreverHistorico("{\"intervaloSeg\":%d,\"series\":[", HIST_INTERVALO_MS / 1000);
   for (int idx = 0; idx < TOTAL_SENSORES; idx++) {
-    pos += snprintf(json + pos, sizeof(json) - pos,
-      "%s{\"nome\":\"%s\",\"tipo\":\"%s\",\"valor1\":[",
+    escreverHistorico("%s{\"nome\":\"%s\",\"tipo\":\"%s\",\"valor1\":[",
       (idx > 0 ? "," : ""), sensores[idx].nome, nomeTipoSensor(sensores[idx]));
     for (int i = 0; i < histQuantidade[idx]; i++) {
-      pos += snprintf(json + pos, sizeof(json) - pos, "%s%.2f", (i > 0 ? "," : ""), histTemperatura[idx][i]);
+      escreverHistorico("%s%.2f", (i > 0 ? "," : ""), histTemperatura[idx][i]);
     }
-    pos += snprintf(json + pos, sizeof(json) - pos, "],\"valor2\":[");
+    escreverHistorico("],\"valor2\":[");
     for (int i = 0; i < histQuantidade[idx]; i++) {
-      pos += snprintf(json + pos, sizeof(json) - pos, "%s%.2f", (i > 0 ? "," : ""), histUmidadePressao[idx][i]);
+      escreverHistorico("%s%.2f", (i > 0 ? "," : ""), histUmidadePressao[idx][i]);
     }
-    pos += snprintf(json + pos, sizeof(json) - pos, "]}");
+    escreverHistorico("]}");
   }
+  escreverHistorico("]}");
 
-  pos += snprintf(json + pos, sizeof(json) - pos, "]}");
-
-  server.send(200, "application/json", json);
+  if (posBlocoHistorico > 0) server.sendContent(blocoHistorico, posBlocoHistorico);
+  server.sendContent("");  // fim da resposta em pedacos
 }
 
 // GET /historico.csv - o mesmo historico do /historico (RAM, ultimos HIST_TAMANHO pontos de cada
-// sensor), em CSV pra abrir no Excel/planilha. So cobre a janela em memoria (30 min no padrao
+// sensor), em CSV pra abrir no Excel/planilha. So cobre a janela em memoria (12 h no padrao
 // atual: HIST_TAMANHO * HIST_INTERVALO_MS) - nao ha cartao SD nem RTC neste firmware de teste,
 // entao "segundos_atras" e relativo a agora, nao um horario real.
 void handleExportarCSV() {
@@ -1040,7 +736,8 @@ void handleExportarCSV() {
 }
 
 // GET /saida-manual?id=<0|1|2|3>&estado=<0|1> - liga/desliga Estagio 1 (0), Estagio 2 (1),
-// Ventoinha 1 (2) ou Ventoinha 2 (3). So funciona no modo manual.
+// Ventoinha 1 (2) ou Ventoinha 2 (3). Estagios e Ventoinha 1 so no modo manual; a Ventoinha 2
+// (teste) nos dois modos.
 void handleSaidaManual() {
   if (!server.hasArg("id") || !server.hasArg("estado")) {
     server.send(400, "text/plain", "faltando id ou estado");
@@ -1095,8 +792,9 @@ void handleModo() {
   // automatico nao deve retomar sozinho um ciclo antigo ao voltar.
   if (!modoManual && novoManual) {
     for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-      cicloIncompleto[i] = false;
-      preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], false);
+      encerrarCiclo(i);
+      cicloEsgotado[i] = false;
+      travaTempoMaximo[i] = false;
     }
   }
 
@@ -1142,6 +840,25 @@ void handleLimites() {
   server.send(200, "text/plain", "ok");
 }
 
+// GET /alvo?temp= - temperatura alvo do controle de potencia (topo). Vale em qualquer modo, pra
+// ajustar durante um ciclo sem precisar interromper; a emergencia continua fixa no firmware.
+void handleAlvo() {
+  if (!server.hasArg("temp")) {
+    server.send(400, "text/plain", "faltando temp");
+    return;
+  }
+  float alvo = server.arg("temp").toFloat();
+  if (alvo < TEMPERATURA_ALVO_MINIMA || alvo > TEMPERATURA_ALVO_MAXIMA) {
+    char msg[80];
+    snprintf(msg, sizeof(msg), "o alvo deve ficar entre %.0f e %.0f C", TEMPERATURA_ALVO_MINIMA, TEMPERATURA_ALVO_MAXIMA);
+    server.send(400, "text/plain", msg);
+    return;
+  }
+  temperaturaAlvo = alvo;
+  preferencias.putFloat("tempAlvo", alvo);
+  server.send(200, "text/plain", "ok");
+}
+
 // ============================================================================
 // Atualizacao de firmware por OTA
 // ============================================================================
@@ -1176,15 +893,22 @@ void handleUpdatePagina() {
   server.send(200, "text/html", PAGINA_UPDATE);
 }
 
-// Recebe o .bin em pedacos e grava na particao OTA
+// Recebe o .bin em pedacos e grava na particao OTA. O envio inteiro acontece dentro de uma volta
+// do loop(): as saidas sao desligadas no inicio (nada fica ligado sem controle) e cada pedaco
+// recebido avisa o watchdog (WiFi lento no campo passaria dos 30 s). Se falhar, o loop volta e
+// aplicarSaidas() restaura o estado.
 void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     Serial.printf("OTA: iniciando gravacao de %s\n", upload.filename.c_str());
+    for (int i = 0; i < TOTAL_ESTAGIOS; i++) digitalWrite(PINOS_RESISTENCIA[i], LOW);
+    digitalWrite(PINO_VENTOINHA, LOW);
+    digitalWrite(PINO_VENTOINHA2, LOW);
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       Update.printError(Serial);
     }
   } else if (upload.status == UPLOAD_FILE_WRITE) {
+    esp_task_wdt_reset();
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       Update.printError(Serial);
     }
@@ -1283,8 +1007,12 @@ void atualizarLCD() {
   lcdLinhaSensor(1, sensores[ultimoLido]);
   lcdLinhaSensor(2, sensores[(ultimoLido + 1) % TOTAL_SENSORES]);
 
-  lcdLinha(3, "E1:" + String(estagioAquecendo[0] ? "ON " : "OFF") +
-              " E2:" + String(estagioAquecendo[1] ? "ON " : "OFF") +
+  // estagio aquecendo mostra a potencia (ex.: "E1:42%"), parado mostra OFF
+  String estado[TOTAL_ESTAGIOS];
+  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
+    estado[i] = estagioAquecendo[i] ? String((int)(potencia[i] * 100 + 0.5f)) + "%" : "OFF";
+  }
+  lcdLinha(3, "E1:" + estado[0] + " E2:" + estado[1] +
               " V:" + String(ventoinhaLigada ? "1" : "0") + String(ventoinha2Ligada ? "1" : "0"));
 }
 
@@ -1360,12 +1088,29 @@ void diagnosticarFalhaWifi() {
   WiFi.scanDelete();
 }
 
+// Motivo do reinicio em uma palavra (a pagina traduz). "energia" inclui o botao reset e a gravacao
+// por USB, que no ESP32-S3 aparecem do mesmo jeito.
+const char* lerMotivoReinicio() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "energia";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_SW: return "software";
+    default: return "outro";
+  }
+}
+
 void setup() {
   ultimaMudancaEstagioMs[0] = millis();
   ultimaMudancaEstagioMs[1] = millis();
 
   Serial.begin(115200);
   delay(500);
+  motivoReinicio = lerMotivoReinicio();
+  Serial.printf("Motivo do reinicio: %s\n", motivoReinicio);
   Wire.begin(40, 41);  // SDA=IO40, SCL=IO41
 
   inicializarWatchdog();
@@ -1376,13 +1121,17 @@ void setup() {
   limiteLigarUmidade = preferencias.getFloat("limLigar", PADRAO_LIMITE_LIGAR_UMIDADE);
   limiteDesligarUmidade = preferencias.getFloat("limDesl", PADRAO_LIMITE_DESLIGAR_UMIDADE);
   temperaturaMaximaManual = preferencias.getFloat("tempMax", PADRAO_TEMPERATURA_MAXIMA_MANUAL);
+  temperaturaAlvo = constrain(preferencias.getFloat("tempAlvo", PADRAO_TEMPERATURA_ALVO),
+                              TEMPERATURA_ALVO_MINIMA, TEMPERATURA_ALVO_MAXIMA);
 
-  // Ciclo incompleto tambem sobrevive a reboot: se o ESP caiu no meio de um corte por
-  // temperatura, a prioridade de retomada nao se perde (mas a resistencia em si comeca sempre
-  // desligada abaixo, por seguranca - so a prioridade e restaurada).
+  // Ciclo em andamento sobrevive a reboot: se o ESP caiu no meio de um ciclo, a prioridade de
+  // retomada nao se perde (mas a resistencia em si comeca sempre desligada abaixo, por seguranca -
+  // so a prioridade e restaurada).
   for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
     cicloIncompleto[i] = preferencias.getBool(CHAVE_CICLO_INCOMPLETO[i], false);
+    segundosCiclo[i] = cicloIncompleto[i] ? preferencias.getUInt(CHAVE_TEMPO_CICLO[i], 0) : 0;
   }
+  ciclosRegeneracao = preferencias.getUInt("ciclos", 0);
 
   // Tudo desligado ao iniciar
   for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
@@ -1414,25 +1163,29 @@ void setup() {
     Serial.print(".");
   }
 
+  // O servidor sobe sempre, com ou sem WiFi: se a rede so aparecer depois (energia voltou antes do
+  // roteador/hotspot), o ESP reconecta sozinho e a pagina ja responde, sem precisar reiniciar.
+  server.on("/", HTTP_GET, handleRaiz);
+  server.on("/dados", HTTP_GET, handleDados);
+  server.on("/historico", HTTP_GET, handleHistorico);
+  server.on("/historico.csv", HTTP_GET, handleExportarCSV);
+  server.on("/saida-manual", HTTP_GET, handleSaidaManual);
+  server.on("/modo", HTTP_GET, handleModo);
+  server.on("/limites", HTTP_GET, handleLimites);
+  server.on("/alvo", HTTP_GET, handleAlvo);
+  server.on("/update", HTTP_GET, handleUpdatePagina);
+  server.on("/update", HTTP_POST, handleUpdateResultado, handleUpdateUpload);
+  server.begin();
+
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nConectado!");
     Serial.print("IP do ESP32: ");
     Serial.println(WiFi.localIP());
     Serial.println("Abra esse IP no navegador do PC pra confirmar.");
-
-    server.on("/", HTTP_GET, handleRaiz);
-    server.on("/dados", HTTP_GET, handleDados);
-    server.on("/historico", HTTP_GET, handleHistorico);
-    server.on("/historico.csv", HTTP_GET, handleExportarCSV);
-    server.on("/saida-manual", HTTP_GET, handleSaidaManual);
-    server.on("/modo", HTTP_GET, handleModo);
-    server.on("/limites", HTTP_GET, handleLimites);
-    server.on("/update", HTTP_GET, handleUpdatePagina);
-    server.on("/update", HTTP_POST, handleUpdateResultado, handleUpdateUpload);
-    server.begin();
     Serial.println("Servidor web iniciado na porta 80");
   } else {
     Serial.println("\nFalha ao conectar - confira SSID/senha e se o hotspot esta ligado");
+    Serial.println("O ESP continua tentando; a pagina responde assim que a rede conectar.");
     lcdLinha(1, "Falha ao conectar");
     diagnosticarFalhaWifi();
   }
@@ -1443,28 +1196,35 @@ void loop() {
   // sensor sem responder, etc.).
   esp_task_wdt_reset();
 
-  if (WiFi.status() == WL_CONNECTED) {
-    ultimoWifiOkMs = millis();
-  } else {
-    // Sem supervisao externa ha tempo demais: ninguem consegue ver nem desligar uma resistencia
-    // pela pagina, entao corta tudo por seguranca (sem precisar reiniciar o ESP - so tira a
-    // saida). Volta a funcionar normal assim que o WiFi reconectar sozinho.
-    if (millis() - ultimoWifiOkMs > WIFI_TIMEOUT_SEGURANCA_MS) {
-      for (int i = 0; i < TOTAL_ESTAGIOS; i++) definirEstagio(i, false);
-      ventoinhaLigada = false;
-      ventoinha2Ligada = false;
-      aplicarSaidas();
-    }
-    return;
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  if (wifiOk) ultimoWifiOkMs = millis();
+  // O ESP reconecta sozinho na maioria das quedas, mas nem todo motivo dispara a nova tentativa:
+  // sem WiFi, tenta de novo a cada 30 s.
+  static unsigned long ultimaTentativaWifiMs = 0;
+  if (!wifiOk && millis() - ultimaTentativaWifiMs > 30000) {
+    ultimaTentativaWifiMs = millis();
+    WiFi.reconnect();
   }
+  // Sem supervisao externa ha tempo demais: ninguem consegue ver nem desligar uma resistencia pela
+  // pagina, entao corta tudo por seguranca e o controle fica parado (nada religa sozinho). Volta ao
+  // normal assim que o WiFi reconectar. Antes dos 60 s o controle segue rodando normalmente,
+  // inclusive o controle de temperatura.
+  bool semSupervisao = !wifiOk && (millis() - ultimoWifiOkMs > WIFI_TIMEOUT_SEGURANCA_MS);
 
-  server.handleClient();
+  if (wifiOk) server.handleClient();
 
   if (millis() - ultimaLeituraMs > INTERVALO_LEITURA_MS) {
     ultimaLeituraMs = millis();
     atualizarProximoSensor();
-    controlarEstagios();
+    if (!semSupervisao) controlarEstagios();
   }
+
+  if (semSupervisao) {
+    for (int i = 0; i < TOTAL_ESTAGIOS; i++) definirEstagio(i, false);
+    ventoinhaLigada = false;
+    ventoinha2Ligada = false;
+  }
+  aplicarSaidas();  // a cada volta: a resistencia segue a fracao de potencia dentro da janela
 
   if (millis() - ultimoHistoricoMs > HIST_INTERVALO_MS) {
     ultimoHistoricoMs = millis();

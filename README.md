@@ -1,241 +1,229 @@
 # Secador de Ar Regenerativo — Firmware ESP32-S3
 
-Firmware do secador de ar de sílica-gel que protege o respiro de transformadores de potência.
-O ESP32-S3 lê os sensores de umidade e temperatura, decide quando regenerar (aquecer) cada estágio
-de sílica e aciona resistências e ventoinhas por TRIAC.
+Firmware do secador de ar de sílica-gel para o respiro de transformadores de potência. O ESP32-S3
+lê sensores de umidade e temperatura, decide quando regenerar cada um dos dois estágios de sílica e
+aciona resistências e ventoinhas por TRIAC.
 
-O repositório tem dois firmwares principais:
+> **Explicação detalhada da lógica e do código:** [Explicacao_Codigo_Secador.pdf](Explicacao_Codigo_Secador.pdf)
+> (para quem está começando no projeto).
 
-| Firmware | Arquivo | Para que serve |
+## Firmwares
+
+| Firmware | Arquivo | Uso |
 |---|---|---|
-| **WiFi** | `src/teste_wifi_servidor.cpp` | Bancada de testes: página web com leituras, gráficos, modo manual e OTA |
-| **Modbus RTU** | `src/teste_modbus.cpp` | Produto final: o ESP vira escravo Modbus via RS-485 e um painel (IHM) no PC lê e comanda |
+| WiFi | `src/teste_wifi_servidor.cpp` | Bancada e teste de campo: página web, gráficos, modo manual, OTA. Controle de potência |
+| Modbus RTU | `src/teste_modbus.cpp` | Produto final: escravo Modbus via RS-485, operado pelo painel [Software_modbus](https://github.com/hfc10/Software_modbus). Controle liga/desliga |
 
-Os dois rodam a **mesma lógica de controle**. O controle mora no ESP: se a página ou o painel
-saírem do ar, o secador continua funcionando sozinho.
+O controle roda no ESP; a página e o painel só leem e comandam.
 
----
+## Como rodar
 
-## Como funciona
+**Requisitos:** VS Code + extensão PlatformIO. As bibliotecas são baixadas automaticamente ou estão em `lib/`.
 
-O transformador "respira" pelo secador: quando o óleo esquenta e dilata, ele expele ar; quando
-esfria e contrai, ele puxa ar de fora. O ar que entra passa pela sílica-gel, que retém a umidade
-antes de ela chegar ao óleo. Com o tempo a sílica satura, e o secador a regenera aquecendo-a para
-expulsar a água.
-
-São **dois estágios** de sílica, cada um com um sensor no **topo** e outro na **base**. A umidade
-entra pelo topo e a regeneração empurra a umidade para baixo, então:
-
-- **Liga** um estágio quando a umidade do **topo** passa do limite de ligar (padrão 55%).
-- **Desliga** quando a umidade da **base** cai abaixo do limite de desligar (padrão 8%):
-  o estágio inteiro secou e o ciclo está concluído.
-
-### Regras do modo automático
-
-- **Um estágio por vez.** Enquanto um regenera, o outro fica de guarda.
-- **Corte por temperatura** do topo: desliga acima de **85 °C** e só religa com **70 °C** ou menos
-  (histerese de 15 °C para não ficar ligando e desligando).
-- **Ciclo pendente com prioridade.** Todo ciclo iniciado fica marcado como "em andamento" na
-  memória (NVS) até a base secar. Se o estágio for cortado por temperatura ou o ESP reiniciar no
-  meio (queda de energia), ele retoma esse ciclo com prioridade assim que esfriar, sem depender
-  do topo estar úmido de novo. Se a base já estiver seca ao voltar, o ciclo é dado por encerrado.
-- **Ventoinha 1** fica ligada enquanto algum estágio aquece ou tem ciclo pendente (ajuda a esfriar
-  e mantém o ar circulando durante a espera).
-- **Sempre inicia desligado** e em automático após qualquer reboot. Resistência nunca volta
-  ligada sozinha no boot; só a marca de ciclo pendente sobrevive.
-
-### Modo manual (bancada)
-
-Liga e desliga resistências e ventoinhas direto pela página ou pelo painel. O corte por
-temperatura continua valendo, com limite ajustável (padrão 50 °C). O manual não grava nada:
-entrar nele descarta os ciclos pendentes, para o automático não retomar um ciclo antigo depois.
-
-### Segurança
-
-- **Watchdog de 30 s:** se o `loop()` travar, o ESP reinicia sozinho.
-- **Só WiFi:** 60 s sem WiFi desliga resistências e ventoinhas (ninguém supervisionando).
-  No Modbus é diferente de propósito: se o mestre sumir, o ESP continua secando.
-- Sensor sem leitura válida nunca liga nada.
-
----
-
-## Hardware
-
-Placa **"Secador de Ar V1.1"** com ESP32-S3 (`esp32-s3-devkitc-1` no PlatformIO).
-
-| Função | Pino / endereço |
-|---|---|
-| Resistência Estágio 1 (TRIAC RES_1) | GPIO14 |
-| Resistência Estágio 2 (TRIAC RES_2) | GPIO13 |
-| Ventoinha 1 (TRIAC RES_3) | GPIO12 |
-| Ventoinha 2 (TRIAC RES_4, só para teste) | GPIO11 |
-| LEDs dos estágios | GPIO15, GPIO16 |
-| I2C (SDA / SCL) | GPIO40 / GPIO41 |
-| RS-485 (MAX485, direção automática) RX2 / TX2 | GPIO38 / GPIO37 |
-| Multiplexador I2C TCA9548A | 0x70 |
-| SHT40 (umidade e temperatura) | 0x44 |
-| BMP180 (pressão e temperatura ambiente) | 0x77 |
-| LCD 20x4 I2C | 0x27 |
-
-Os quatro SHT40 têm o mesmo endereço, então cada um fica num canal do multiplexador:
-
-| Sensor | Canal |
-|---|---|
-| Estágio 1 — Topo | 1 |
-| Estágio 1 — Base | 0 |
-| Estágio 2 — Topo | 4 |
-| Estágio 2 — Base | 2 |
-| Ambiente (BMP180) | 6 |
-
-O canal 3 não está disponível na placa.
-
----
-
-## Como compilar e gravar
-
-**Requisitos:** [VS Code](https://code.visualstudio.com/) com a extensão
-[PlatformIO](https://platformio.org/install/ide?install=vscode). As bibliotecas são baixadas ou
-já estão na pasta `lib/`.
-
-1. **Credenciais de WiFi.** Copie `include/credenciais_exemplo.h` para `include/credenciais.h` e
-   preencha a rede e a senha. Esse arquivo fica fora do Git.
-2. **Porta USB.** Ajuste `upload_port` no `platformio.ini` (hoje `COM4`).
-3. **Compile e grave** o ambiente desejado:
+1. Copie `include/credenciais_exemplo.h` para `include/credenciais.h` e preencha a rede WiFi
+   (o arquivo é ignorado pelo Git).
+2. Ajuste `upload_port` no `platformio.ini` (hoje `COM4`).
+3. Compile e grave pelo terminal, escolhendo o environment:
 
 ```
 pio run -e teste_wifi_servidor -t upload
 pio run -e teste_modbus -t upload
+pio device monitor            # 115200 baud; mostra o IP no firmware WiFi
 ```
 
-Cada teste é um *environment* próprio no `platformio.ini`, compilando só o seu arquivo. Assim os
-vários testes convivem em `src/` sem conflito de `setup()`/`loop()`.
+Use o terminal em vez do botão Upload do VS Code: com vários environments, o botão pode gravar o
+firmware errado.
 
-| Environment | Arquivo | O que faz |
+| Environment | Arquivo | Função |
 |---|---|---|
-| `teste_resistencias` | `src/Secador_Novo2026.cpp` | Liga cada resistência por botão, para validar fiação |
-| `teste_sensores` | `src/teste_sensores.cpp` | Varre os canais do multiplexador e mostra as leituras |
+| `teste_wifi_servidor` | `src/teste_wifi_servidor.cpp` | Firmware WiFi completo |
+| `teste_modbus` | `src/teste_modbus.cpp` | Firmware Modbus completo |
+| `teste_resistencias` | `src/Secador_Novo2026.cpp` | Liga cada resistência por botão |
+| `teste_sensores` | `src/teste_sensores.cpp` | Varre o multiplexador e mostra as leituras |
 | `teste_ventoinhas` | `src/teste_ventoinhas.cpp` | Liga cada ventoinha por botão |
-| `teste_wifi_servidor` | `src/teste_wifi_servidor.cpp` | Firmware WiFi completo (controle + página web) |
-| `teste_modbus` | `src/teste_modbus.cpp` | Firmware Modbus completo (controle + escravo RS-485) |
 
-Monitor serial: `pio device monitor` (115200 baud).
+**OTA (firmware WiFi):** `pio run -e teste_wifi_servidor`, abrir `http://<ip>/update` e enviar
+`.pio/build/teste_wifi_servidor/firmware.bin`. O rodapé da página mostra a data de compilação do
+firmware gravado.
 
----
+## Hardware
 
-## Firmware WiFi
+Placa "Secador de Ar V1.1", ESP32-S3 (`esp32-s3-devkitc-1`).
 
-Conecta na rede de `credenciais.h` e mostra o IP no Monitor Serial. Abra esse IP no navegador.
+| Função | Pino / endereço |
+|---|---|
+| Resistência Estágio 1 / Estágio 2 | GPIO14 / GPIO13 |
+| Ventoinha 1 / Ventoinha 2 (teste) | GPIO12 / GPIO11 |
+| LEDs | GPIO15, GPIO16 |
+| LM35 (analógico) | GPIO3 |
+| I2C SDA / SCL | GPIO40 / GPIO41 |
+| RS-485 RX2 / TX2 | GPIO38 / GPIO37 |
+| TCA9548A / SHT40 / BMP180 / LCD 20x4 | 0x70 / 0x44 / 0x77 / 0x27 |
 
-A página mostra o esquema do tubo com a saturação de cada estágio, os cartões dos sensores com
-gráficos de tendência, o estado de cada estágio ("aquecendo há 4min", "ciclo pendente"), o modo,
-as ventoinhas e os limites (editáveis no manual).
+| Sensor | Canal do mux |
+|---|---|
+| Estágio 1 Topo (SHT40) | 1 |
+| Estágio 1 Base (SHT40) | 0 |
+| Estágio 2 Topo (SHT40) | 4 |
+| Estágio 2 Base (SHT40) | 2 |
+| Ambiente (BMP180) | 6 |
+
+Alimente a placa pela fonte: só pelo USB ela pode reiniciar ao ligar o WiFi.
+
+## Lógica de controle
+
+**Automático**
+- Um estágio regenera por vez. Liga com a umidade do **topo** acima do limite de ligar (padrão 50%)
+  e desliga com a umidade da **base** abaixo do limite de desligar (padrão 8%): ciclo concluído,
+  contado na NVS.
+- Tempo máximo de ciclo (WiFi): 6 h. Se a base não secar, o ciclo é encerrado sem contar como
+  concluído, aparece um aviso na página e o estágio só volta a ligar depois que o topo secar. O tempo
+  é salvo na NVS a cada 10 min e não zera com queda de energia.
+- Estágio 1 tem prioridade sobre o 2.
+- Ciclo em andamento fica marcado na NVS; após reboot, é retomado antes de qualquer ciclo novo.
+- Nenhuma partida até todos os sensores terem sido lidos uma vez (~12 s após o boot).
+- Ventoinha 1 ligada enquanto algum estágio aquece ou tem ciclo pendente.
+
+**Calor**
+- WiFi: controle de potência PI com previsão. PWM lento em janela de 20 s, alvo no topo (padrão
+  85 °C, ajustável de 30 a 100 °C), máximo 60%, corte de emergência a 105 °C travado até cair
+  abaixo do alvo.
+- Modbus: liga/desliga, corta a 81 °C e religa a 74 °C.
+
+**Manual:** saídas comandadas pela página ou pelo painel; resistências a 100% com corte na
+temperatura máxima do manual (padrão 50 °C). Nada é gravado na NVS. Entrar no manual apaga as
+marcas de ciclo pendente; voltar ao automático desliga os estágios e a Ventoinha 1.
+
+**Segurança:** watchdog de 30 s; saídas desligadas no boot; sensor sem leitura nunca liga nada.
+No WiFi, leitura do SHT40 com CRC errado é descartada, e 30 min sem conexão desliga tudo e pausa o
+controle (sem WiFi o ESP tenta reconectar a cada 30 s). No Modbus, o ESP continua operando sem o
+mestre.
+
+### Parâmetros (`teste_wifi_servidor.cpp`)
+
+| Constante | Valor | Descrição |
+|---|---|---|
+| `INTERVALO_LEITURA_MS` | 2000 | Lê um sensor e roda o controle |
+| `PADRAO_LIMITE_LIGAR_UMIDADE` | 50 | % no topo para ligar |
+| `PADRAO_LIMITE_DESLIGAR_UMIDADE` | 8 | % na base para desligar |
+| `PADRAO_TEMPERATURA_MAXIMA_MANUAL` | 50 | Corte do manual (°C) |
+| `PADRAO_TEMPERATURA_ALVO` | 85 | Alvo do controle de potência (°C) |
+| `TEMPERATURA_EMERGENCIA` | 105 | Corte de emergência (°C) |
+| `BANDA_PROPORCIONAL_C` | 10 | Banda proporcional (°C) |
+| `TEMPO_INTEGRAL_S` | 900 | Tempo integral (s) |
+| `TEMPO_PREVISAO_S` | 240 | Horizonte da previsão de temperatura (s) |
+| `JANELA_POTENCIA_MS` | 20000 | Janela do PWM lento |
+| `POTENCIA_MAXIMA` | 0.6 | Potência máxima no automático |
+| `TEMPO_MAXIMO_CICLO_S` | 6 h | Encerra o ciclo se a base não secar |
+| `HIST_TAMANHO` × `HIST_INTERVALO_MS` | 720 × 2 min | Histórico de 24 h (RAM) |
+| `WIFI_TIMEOUT_SEGURANCA_MS` | 30 min | Desliga tudo sem WiFi |
+
+Os `PADRAO_*` só valem enquanto o valor não foi salvo pela página.
+
+### NVS (namespace `secador`, compartilhado pelos dois firmwares)
+
+| Chave | Tipo | Conteúdo |
+|---|---|---|
+| `limLigar`, `limDesl` | float | Limites de umidade |
+| `tempMax` | float | Temperatura máxima do manual |
+| `tempAlvo` | float | Alvo do controle de potência |
+| `cicloIncE1`, `cicloIncE2` | bool | Ciclo em andamento |
+| `tempoCicE1`, `tempoCicE2` | uint | Tempo do ciclo em andamento (s), só no WiFi |
+| `ciclos` | uint | Ciclos concluídos |
+
+## Firmware WiFi: rotas HTTP
 
 | Rota | Função |
 |---|---|
-| `GET /` | Página principal |
-| `GET /dados` | Estado atual em JSON |
-| `GET /historico` | Séries dos gráficos em JSON |
-| `GET /historico.csv` | Histórico em CSV (planilha) |
-| `GET /modo?manual=0\|1` | Troca automático / manual |
-| `GET /saida-manual?id=N&estado=0\|1` | Liga/desliga: 0 = Estágio 1, 1 = Estágio 2, 2 = Ventoinha 1, 3 = Ventoinha 2 |
-| `GET /limites?ligar=&desligar=&temp=` | Grava os limites (salvos na NVS) |
-| `GET /update` | Atualização de firmware por OTA |
+| `GET /` | Página (`include/pagina_web.h`) |
+| `GET /dados` | Estado atual em JSON (a página consulta a cada 2 s), incluindo o tempo de ciclo e o motivo do último reinício |
+| `GET /historico` | Séries dos gráficos, resposta em chunks (a cada 30 s) |
+| `GET /historico.csv` | Histórico em CSV |
+| `GET /modo?manual=0\|1` | Automático / manual |
+| `GET /saida-manual?id=N&estado=0\|1` | 0 = E1, 1 = E2, 2 = Ventoinha 1, 3 = Ventoinha 2. Só no manual, exceto a Ventoinha 2 |
+| `GET /limites?ligar=&desligar=&temp=` | Grava limites (só no manual) |
+| `GET /alvo?temp=` | Grava o alvo, 30–100 °C |
+| `GET/POST /update` | OTA |
 
-**Histórico:** um ponto a cada 2 min, 12 h em memória RAM. Não há cartão SD nem relógio, então
-some num reboot e o CSV traz o tempo relativo ("segundos atrás").
+O servidor sobe mesmo se o WiFi não conectar no boot: quando a rede aparecer, a página já responde.
+O rodapé da página mostra o motivo do último reinício (energia, brownout, watchdog, OTA). Durante
+uma atualização OTA as saídas ficam desligadas.
 
-**Atualização sem cabo (OTA):** compile com `pio run -e teste_wifi_servidor`, abra `http://<ip>/update`
-e envie o arquivo `.pio/build/teste_wifi_servidor/firmware.bin`.
+A página calcula a umidade absoluta ("água no ar", g/m³) pela fórmula de Magnus a partir da
+temperatura e da umidade de cada SHT40. Eventos e faixas de aquecimento são montados no navegador.
 
----
+## Firmware Modbus: mapa de registradores
 
-## Firmware Modbus RTU
+Escravo **ID 1**, **9600 baud, 8N1**, UART2. LED1 pisca a cada byte recebido; LED2 indica alarme.
 
-Escravo **ID 1**, **9600 baud, 8N1**, pela UART2 ligada ao MAX485. O LED1 pisca a cada byte
-recebido, para confirmar comunicação sem o Monitor Serial.
+**Input Registers (0x04)**, valores ×10
 
-### Mapa de registradores
-
-**Input Registers (função 0x04)** — valores ×10 (ex.: 234 = 23,4)
-
-| Endereço | Conteúdo |
+| End. | Conteúdo |
 |---|---|
-| 0–1 | Estágio 1 Topo: temperatura, umidade |
-| 2–3 | Estágio 1 Base: temperatura, umidade |
-| 4–5 | Estágio 2 Topo: temperatura, umidade |
-| 6–7 | Estágio 2 Base: temperatura, umidade |
-| 8–9 | Ambiente BMP180: temperatura, pressão (hPa) |
-| 10–11 | SHT25 no canal 0 (temporário, de teste) |
-| 12–13 | Segundos desde que o Estágio 1 / 2 ligou ou desligou (sem ×10; satura em 65535) |
+| 0–1 | E1 Topo: temperatura, umidade |
+| 2–3 | E1 Base: temperatura, umidade |
+| 4–5 | E2 Topo: temperatura, umidade |
+| 6–7 | E2 Base: temperatura, umidade |
+| 8–9 | BMP180: temperatura, pressão (hPa) |
+| 10–11 | SHT25 no canal 0 (temporário) |
+| 12–13 | Segundos desde a última mudança do E1 / E2 (sem ×10, satura em 65535) |
 
-**Discrete Inputs (função 0x02)**
+**Discrete Inputs (0x02)**
 
-| Endereço | Conteúdo |
+| End. | Conteúdo |
 |---|---|
-| 0–5 | Sensor respondeu na última leitura (mesma ordem acima) |
-| 6 | Alarme: falha de funcionamento (nenhum sensor respondendo) |
-| 7 | Alarme: sílica no fim da vida útil (limite de ciclos) |
-| 8–9 | Estágio 1 / 2 com ciclo pendente |
+| 0–5 | Sensor respondendo (mesma ordem acima) |
+| 6 | Alarme: falha de funcionamento |
+| 7 | Alarme: fim de vida da sílica |
+| 8–9 | Ciclo pendente E1 / E2 |
 
-**Holding Registers (funções 0x03 / 0x06 / 0x10)**
+**Holding Registers (0x03 / 0x06 / 0x10)**
 
-| Endereço | Conteúdo |
+| End. | Conteúdo |
 |---|---|
-| 0 | Valor fixo 1234 (teste de comunicação) |
-| 1 | Ciclos de regeneração concluídos (persistente) |
-| 2 | Limite de umidade do topo para ligar (×10) |
-| 3 | Limite de umidade da base para desligar (×10) |
-| 4 | Temperatura máxima do modo manual (×10) |
+| 0 | 1234 fixo (teste de comunicação) |
+| 1 | Ciclos concluídos |
+| 2–4 | Limite de ligar, limite de desligar, temperatura máxima do manual (×10). Gravar juntos com 0x10 |
 
-Os limites 2–4 devem ser gravados juntos, num quadro só (função 0x10). O ESP valida o conjunto e
-recusa valores inválidos, devolvendo os anteriores.
+**Coils (0x01 / 0x05)**
 
-**Coils (funções 0x01 / 0x05)**
-
-| Endereço | Conteúdo |
+| End. | Conteúdo |
 |---|---|
 | 0 | Ventoinha 1 |
-| 1 | Resistência Estágio 1 |
-| 2 | Resistência Estágio 2 |
-| 3 | Ventoinha 2 (só manual) |
-| 4 | Modo manual (1) / automático (0) |
+| 1–2 | Resistência E1 / E2 |
+| 3 | Ventoinha 2 |
+| 4 | Modo manual |
 
-No automático o ESP decide e sobrescreve os coils 0–3 (escrita do mestre é ignorada). No manual
-eles comandam as saídas.
-
-O painel que lê esses registradores (Python + Flask, com gráficos, eventos e modo quiosque para
-tela de IHM) fica em [hfc10/Software_modbus](https://github.com/hfc10/Software_modbus).
-
----
+No automático, os coils 0–3 refletem o estado real e escritas do mestre são sobrescritas.
 
 ## Estrutura do repositório
 
 ```
-src/                 firmwares e testes (um environment do PlatformIO para cada)
-include/             credenciais.h (fora do Git) e o modelo credenciais_exemplo.h
-lib/                 bibliotecas locais: BMP180, LiquidCrystal_I2C, AHT20
-modulos_futuros/     código WiFi antigo guardado para reaproveitar (não é compilado)
-backup_arquivos/     versões antigas do programa completo (referência, não é compilado)
-platformio.ini       placa, environments e dependências
-Explicacao_Codigo_Secador.pdf   guia comentado do programa antigo
+src/                 firmwares e testes (um environment por arquivo)
+include/             pagina_web.h, credenciais.h (fora do Git), credenciais_exemplo.h
+lib/                 BMP180, LiquidCrystal_I2C, AHT20
+modulos_futuros/     código WiFi antigo para reaproveitar (não compilado)
+backup_arquivos/     versões antigas (não compilado)
+Explicacao_Codigo_Secador.pdf   explicação detalhada da lógica e do código
 ```
 
-## Bibliotecas
+**Bibliotecas:** núcleo Arduino-ESP32 (`Wire`, `WiFi`, `WebServer`, `Update`, `Preferences`,
+`esp_task_wdt`), as locais em `lib/` e [`emelianov/modbus-esp8266`](https://github.com/emelianov/modbus-esp8266)
+(só no Modbus). O SHT40 é lido direto por I2C (comando 0xFD), sem biblioteca.
 
-- **Núcleo Arduino-ESP32:** `Wire`, `WiFi`, `WebServer`, `Update`, `Preferences` (NVS) e
-  `esp_task_wdt` (watchdog).
-- **Locais, em `lib/`:** `BMP180` (BMP180I2C), `LiquidCrystal_I2C` e `AHT20` (só no
-  `teste_sensores`).
-- **Baixada pelo PlatformIO:** [`emelianov/modbus-esp8266`](https://github.com/emelianov/modbus-esp8266)
-  (Modbus RTU, só no `teste_modbus`).
-- O SHT40 é lido direto por I2C (comando 0xFD), sem biblioteca.
+## Problemas conhecidos
+
+| Sintoma | Causa / solução |
+|---|---|
+| ESP não conecta no WiFi | O Serial mostra o motivo e as redes visíveis. A rede precisa ser 2,4 GHz e WPA2 |
+| Porta COM some e volta ao ligar o WiFi | Alimentação insuficiente; usar a fonte da placa |
+| `read in flex scanner failed` ao compilar | Conflito do OneDrive em `.pio`; rodar `pio run -e <env> -t clean` e excluir `.pio` da sincronização |
+| Secagem empaca (água no ar igual no topo e na base) | Falta renovação de ar; conferir a entrada de ar e o sentido da ventoinha |
 
 ## Pendências
 
-- **Trava por fluxo do transformador.** O secador não deve regenerar enquanto o transformador
-  puxa ar (o ar entraria úmido pela sílica que está soltando água). Existia no programa antigo
-  com uma chave de fluxo; ainda não foi portada. Precisa ter precedência sobre a regra da
-  ventoinha. Em estudo: chave mecânica ou sensor de pressão diferencial, que também diria o
-  sentido do fluxo e permitiria travar só quando o transformador puxa.
-- Número real de ciclos suportados pela sílica (hoje um valor de exemplo de 5000), conforme a
-  ficha técnica do fornecedor.
+- Trava/permissão por fluxo do transformador (regenerar na expiração).
+- Fim de ciclo pela diferença de água no ar entre base e topo.
+- Portar para o firmware Modbus: controle de potência, tempo máximo de ciclo e CRC do SHT40.
+- Número real de ciclos da sílica (hoje 5000, valor de exemplo).
+- Ensaio de vazão (≥ 30 L/min para secadores acima de 5 kg).

@@ -9,3 +9,6 @@ include/credenciais.h
 
 # Logs do monitor serial (monitor_filters = log2file)
 logs/
+
+# Versao com a rede propria do secador: em desenvolvimento, fica so na maquina por enquanto
+src/secador_rede_propria.cpp

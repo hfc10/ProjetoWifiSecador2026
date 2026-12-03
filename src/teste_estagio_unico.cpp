@@ -1,17 +1,27 @@
 /*
- * Secador de Ar - monitoramento e controle via WiFi (ESP32-S3)
+ * Secador de ar regenerativo - versao de BANCADA (ESP32-S3): entra no hotspot do PC
  *
- *  - Le 4x SHT40 (topo/base dos 2 estagios) e 1x BMP180 (ambiente) pelo multiplexador I2C TCA9548A.
- *  - Modo AUTOMATICO: regenera UM estagio por vez, do topo umido ate a base secar; no meio a
- *    resistencia e dosada (controle de potencia) pra segurar o topo na temperatura alvo, com corte
- *    de emergencia fixo. A ventoinha acompanha; ciclo interrompido por reboot retoma com prioridade.
- *  - Watchdog (30s): reinicia o ESP sozinho se o loop() travar por qualquer motivo.
- *  - Modo MANUAL: liga/desliga estagios e ventoinha direto pela pagina e ajusta os limites.
- *  - Pagina web com leituras, graficos de tendencia e atualizacao de firmware por OTA (/update).
+ * Mesmo controle do secador_rede_propria.cpp (a versao final, que cria a propria rede). Aqui o ESP
+ * entra no hotspot WIFI_SSID/WIFI_SENHA de include/credenciais.h, e sem WiFi por 30 min corta tudo.
  *
- * Uso: ajuste a rede/senha em include/credenciais.h e grave por USB na primeira vez
- * (pio run -e teste_wifi_servidor -t upload). Depois, atualize pelo navegador em /update com o .bin
- * gerado por "pio run -e teste_wifi_servidor". O IP aparece no Monitor Serial (115200).
+ * Uma coluna de silica so (sem divisoria), com 8 resistencias em 2 grupos de 4 ("metades", um TRIAC
+ * cada) e 4 SHT40 por altura, de baixo pra cima: base (por onde sai o vapor na regeneracao), meio
+ * inferior, meio superior e topo. Mais o BMP180 (ambiente) e o LM35 da placa.
+ *
+ *  - Automatico: um ciclo so, as 2 metades ligando e desligando juntas.
+ *      Liga:    qualquer um dos 4 sensores acima do limite de ligar.
+ *      Desliga: base abaixo do limite de desligar e nenhum sensor ainda acima do limite de ligar; ou
+ *               o tempo maximo de ciclo. Depois do ciclo a ventoinha segue mais alguns minutos.
+ *    Cada metade tem o seu controle de potencia (PWM lento) pelo sensor mais alto dela (metade de
+ *    baixo = meio inferior, metade de cima = topo), pra segurar a temperatura alvo; a emergencia
+ *    corta as duas se QUALQUER sensor passar do limite.
+ *  - Manual: liga/desliga cada metade e as ventoinhas pela pagina e ajusta os limites.
+ *  - Watchdog (30 s), retomada do ciclo depois de queda de energia, display 20x4, LEDs (amarelo =
+ *    aquecendo, vermelho = falha/alerta), pagina web com graficos e atualizacao por OTA (/update).
+ *
+ * Uso: ajuste a rede/senha em include/credenciais.h e grave por USB
+ * (pio run -e teste_estagio_unico -t upload) ou pelo navegador em /update com o .bin gerado por
+ * "pio run -e teste_estagio_unico". O IP aparece no Monitor Serial (115200) e no display.
  */
 
 #include <Arduino.h>
@@ -23,6 +33,8 @@
 #include <BMP180I2C.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <esp_attr.h>
+#include <lwip/sockets.h>
 #include "credenciais.h"
 #include "pagina_web.h"
 
@@ -45,19 +57,22 @@ const char* SENHA_HOTSPOT = WIFI_SENHA;
 #define ENDERECO_BMP180 0x77
 
 // Pinos de saida (esquematico "Secador de Ar V1.1")
-#define PINO_RES_ESTAGIO1 14  // RES_1 (TRIAC)
-#define PINO_RES_ESTAGIO2 13  // RES_2 (TRIAC)
+#define PINO_RES_BAIXO 14   // RES_1 (TRIAC): as 4 resistencias da metade de baixo
+#define PINO_RES_CIMA 13    // RES_2 (TRIAC): as 4 resistencias da metade de cima
 #define PINO_VENTOINHA 12     // RES_3 (TRIAC, Out3) - ventoinha AC
 #define PINO_VENTOINHA2 11    // RES_4 (TRIAC, Out4) - segunda ventoinha AC (so manual)
-#define PINO_LED1 15          // indica Estagio 1 aquecendo
-#define PINO_LED2 16          // indica Estagio 2 aquecendo
+// LEDs da placa (conferido na bancada: GPIO 15 = amarelo, GPIO 16 = vermelho). Ao ligar,
+// testarLeds() acende um de cada vez com o nome e o pino no display.
+#define PINO_LED_AQUECENDO 15   // amarelo: aceso enquanto aquece
+#define PINO_LED_ALARME 16      // vermelho: fixo = FALHA, piscando = ALERTA (ver verificarAlarmes)
 #define PINO_TEMP_PLACA 3     // LM35 embutido na placa (analogico)
 
-#define TOTAL_ESTAGIOS 2
-const int PINOS_RESISTENCIA[TOTAL_ESTAGIOS] = { PINO_RES_ESTAGIO1, PINO_RES_ESTAGIO2 };
-const int PINOS_LED[TOTAL_ESTAGIOS] = { PINO_LED1, PINO_LED2 };
-const char* CHAVE_CICLO_INCOMPLETO[TOTAL_ESTAGIOS] = { "cicloIncE1", "cicloIncE2" };
-const char* CHAVE_TEMPO_CICLO[TOTAL_ESTAGIOS] = { "tempoCicE1", "tempoCicE2" };
+#define TOTAL_METADES 2      // 0 = metade de baixo, 1 = metade de cima
+const int PINOS_RESISTENCIA[TOTAL_METADES] = { PINO_RES_BAIXO, PINO_RES_CIMA };
+const char* NOMES_METADE[TOTAL_METADES] = { "Metade de baixo", "Metade de cima" };
+// Chaves do ciclo pendente na NVS (os limites, o alvo e a contagem de ciclos tem chaves proprias).
+const char* CHAVE_CICLO_INCOMPLETO = "cicloUnico";
+const char* CHAVE_TEMPO_CICLO = "tempoCicUni";
 
 // Intervalos (ms)
 #define INTERVALO_LEITURA_MS 2000  // le um sensor e executa o controle
@@ -65,9 +80,9 @@ const char* CHAVE_TEMPO_CICLO[TOTAL_ESTAGIOS] = { "tempoCicE1", "tempoCicE2" };
 
 // Limites do controle automatico. Os valores em uso ficam nas variaveis abaixo: sao ajustaveis
 // pela pagina (modo manual) e salvos na NVS; os PADRAO_* valem so enquanto nada foi salvo.
-#define PADRAO_LIMITE_LIGAR_UMIDADE 50       // umidade no topo que dispara o aquecimento
+#define PADRAO_LIMITE_LIGAR_UMIDADE 50       // umidade em qualquer sensor que dispara o aquecimento
 #define PADRAO_LIMITE_DESLIGAR_UMIDADE 8     // umidade na base que confirma que secou
-#define PADRAO_TEMPERATURA_MAXIMA_MANUAL 50  // corte de seguranca no modo manual: temperatura do topo
+#define PADRAO_TEMPERATURA_MAXIMA_MANUAL 50  // corte do manual: sensor de controle de cada metade
 
 // Controle de potencia do automatico. Os sensores do topo ficam colados na placa de aluminio das
 // resistencias e a manta segura o calor: liga/desliga ate um limite passava do ponto (~5 C depois
@@ -93,12 +108,17 @@ const char* CHAVE_TEMPO_CICLO[TOTAL_ESTAGIOS] = { "tempoCicE1", "tempoCicE2" };
 #define JANELA_TAXA_MS 60000UL
 #define POTENCIA_MAXIMA 0.6f
 
-// Tempo maximo de um ciclo no automatico: se a base nao secar em 6 h (ar que nao renova, ar de fora
-// muito umido, sensor da base com problema), encerra sem contar como concluido e libera o outro
-// estagio. O tempo so corre com o ciclo rodando e fica salvo na NVS a cada 10 min: queda de energia
-// no meio nao zera a conta.
-#define TEMPO_MAXIMO_CICLO_S (6UL * 3600UL)
+// Tempo maximo de um ciclo no automatico: se a base nao secar em 4 h (ar que nao renova, ar de fora
+// muito umido, sensor da base com problema), encerra sem contar como concluido. O tempo so corre
+// com o ciclo rodando e fica salvo na NVS a cada 10 min: queda de energia no meio nao zera a conta.
+#define TEMPO_MAXIMO_CICLO_S (4UL * 3600UL)  // na bancada o ciclo leva ~1-2 h
 #define INTERVALO_SALVAR_TEMPO_CICLO_S 600
+
+// Pos-ventilacao: a ventoinha continua ligada esse tempo depois que o ciclo termina, pra tirar o
+// vapor que sobrou nos espacos entre os graos. No teste de bancada a agua no ar caiu 25-40% nos
+// primeiros minutos; depois de ~10 min a umidade comecou a subir (o ar da sala entra por cima e a
+// silica, ja esfriando, volta a absorver). 6 min fica antes disso.
+#define TEMPO_POS_VENTILACAO_MS (6UL * 60UL * 1000UL)
 
 // ============================================================================
 // Estado do sistema
@@ -109,7 +129,7 @@ LiquidCrystal_I2C lcd(0x27, 20, 4);
 BMP180I2C sensorBMP(ENDERECO_BMP180);
 Preferences preferencias;
 
-// false = automatico (controlarEstagios() decide); true = manual (a pagina decide)
+// false = automatico (controlarCiclo() decide); true = manual (a pagina decide)
 bool modoManual = false;
 
 float limiteLigarUmidade = PADRAO_LIMITE_LIGAR_UMIDADE;
@@ -118,43 +138,84 @@ float temperaturaMaximaManual = PADRAO_TEMPERATURA_MAXIMA_MANUAL;
 
 float temperaturaAlvo = PADRAO_TEMPERATURA_ALVO;
 
-// estagioAquecendo = ciclo de regeneracao em andamento (no manual: resistencia ligada pelo botao).
-// A resistencia em si segue potencia[] dentro da janela (no manual a potencia e sempre 100%).
-bool estagioAquecendo[TOTAL_ESTAGIOS] = { false, false };
-unsigned long ultimaMudancaEstagioMs[TOTAL_ESTAGIOS] = { 0, 0 };  // millis() da ultima vez que ligou/desligou
-float potencia[TOTAL_ESTAGIOS] = { 0, 0 };         // 0 a 1, aplicada na janela atual
-float integralPotencia[TOTAL_ESTAGIOS] = { 0, 0 }; // parte lenta (integral) do controle
-bool emergencia[TOTAL_ESTAGIOS] = { false, false }; // topo passou de TEMPERATURA_EMERGENCIA
-float taxaSubida[TOTAL_ESTAGIOS] = { 0, 0 };       // C/s do topo no ultimo minuto (pra previsao)
-float tempRefTaxa[TOTAL_ESTAGIOS] = { 0, 0 };
-unsigned long msRefTaxa[TOTAL_ESTAGIOS] = { 0, 0 };
+// metadeAquecendo = grupo de resistencias em uso (no automatico as 2 juntas durante o ciclo; no
+// manual cada uma pelo seu botao). A resistencia em si segue potencia[] dentro da janela (no manual
+// a potencia e sempre 100%).
+bool metadeAquecendo[TOTAL_METADES] = { false, false };
+unsigned long ultimaMudancaAquecimentoMs = 0;  // millis() de quando o aquecimento ligou ou desligou
+float potencia[TOTAL_METADES] = { 0, 0 };         // 0 a 1, aplicada na janela atual
+float integralPotencia[TOTAL_METADES] = { 0, 0 }; // parte lenta (integral) do controle
+bool emergencia[TOTAL_METADES] = { false, false }; // topo passou de TEMPERATURA_EMERGENCIA
+float taxaSubida[TOTAL_METADES] = { 0, 0 };       // C/s do topo no ultimo minuto (pra previsao)
+float tempRefTaxa[TOTAL_METADES] = { 0, 0 };
+unsigned long msRefTaxa[TOTAL_METADES] = { 0, 0 };
 unsigned long inicioJanelaMs = 0;
 unsigned long ultimoControlePotenciaMs = 0;
 bool ventoinhaLigada = false;
 bool ventoinha2Ligada = false;   // ventoinha de teste: so a pagina liga (nos dois modos); o automatico nao mexe
 
-// "Ciclo em andamento": vira true quando o automatico liga um estagio e so volta a false quando a
-// base dele seca (ciclo concluido). Salvo na NVS: se o ESP reiniciar no meio (queda de energia), o
-// ciclo e retomado com prioridade, sem depender do topo estar umido de novo (o topo seca antes da
-// base e nao voltaria a pedir sozinho). A resistencia em si nunca volta ligada sozinha no boot
-// (estagioAquecendo comeca sempre desligado, de proposito); so essa marca sobrevive. Entrar no
-// modo manual apaga as marcas.
-bool cicloIncompleto[TOTAL_ESTAGIOS] = { false, false };
+// "Ciclo em andamento" (um so, das 2 metades juntas): vira true quando o automatico liga e so volta
+// a false quando o ciclo conclui. Salvo na NVS: se o ESP reiniciar no meio (queda de energia), o
+// ciclo e retomado, sem depender de algum sensor estar umido de novo. As resistencias em si nunca
+// voltam ligadas sozinhas no boot (metadeAquecendo comeca sempre desligado, de proposito); so essa
+// marca sobrevive. Entrar no modo manual apaga a marca.
+bool cicloIncompleto = false;
 
-// Tempo do ciclo atual (s), somado enquanto o estagio aquece no automatico; salvo na NVS junto com
-// o ciclo em andamento. Zera ao comecar um ciclo novo e ao terminar.
-float segundosCiclo[TOTAL_ESTAGIOS] = { 0, 0 };
-// Ultimo ciclo do estagio encerrado por TEMPO_MAXIMO_CICLO_S (aviso na pagina ate o proximo ciclo).
-bool cicloEsgotado[TOTAL_ESTAGIOS] = { false, false };
-// Depois de encerrar pelo tempo maximo o estagio so volta a ligar quando o topo tiver secado (abaixo
-// do limite de ligar). Sem isso, com o topo ainda umido ele religaria na hora, em ciclos de 6 h.
-bool travaTempoMaximo[TOTAL_ESTAGIOS] = { false, false };
+// Tempo do ciclo atual (s), somado enquanto aquece no automatico; salvo na NVS junto com o ciclo em
+// andamento. Zera ao comecar um ciclo novo e ao terminar.
+float segundosCiclo = 0;
+// Ultimo ciclo encerrado por TEMPO_MAXIMO_CICLO_S (aviso na pagina ate o proximo ciclo).
+bool cicloEsgotado = false;
+// Depois de encerrar pelo tempo maximo so volta a ligar quando nenhum sensor estiver acima do limite
+// de ligar. Sem isso, com a silica ainda umida religaria na hora, em ciclos de 4 h.
+bool travaTempoMaximo = false;
+// Pos-ventilacao em andamento (ver TEMPO_POS_VENTILACAO_MS). Nao vai pra NVS: se o ESP reiniciar
+// nesse meio tempo, a ventoinha so fica desligada uns minutos antes.
+bool posVentilando = false;
+unsigned long inicioPosVentilacaoMs = 0;
 
-// Ciclos de regeneracao concluidos (base secou no automatico). Mesma chave "ciclos" da NVS que o
-// teste_modbus.cpp usa: na mesma placa os dois firmwares continuam a mesma contagem.
+// Ultimo ciclo terminado, pro display: quanto durou, a base no fim, se esgotou o tempo e ha quanto
+// tempo foi. Sem relogio (RTC): o "ha quanto tempo" conta os minutos com o secador ligado e e salvo
+// na NVS a cada INTERVALO_SALVAR_DESDE_CICLO_MS, entao sobrevive a queda de energia (o tempo
+// desligado nao conta). UINT32_MAX = ainda nao houve ciclo nesta placa.
+#define INTERVALO_SALVAR_DESDE_CICLO_MS (10UL * 60UL * 1000UL)
+uint32_t duracaoUltimoCicloS = 0;          // 0 = nenhum ciclo ainda
+float umidadeBaseFimCiclo = NAN;           // base de baixo quando o ciclo terminou
+bool ultimoCicloEsgotou = false;           // terminou pelo tempo maximo (nao secou)
+uint32_t minutosDesdeCicloBase = UINT32_MAX;
+unsigned long referenciaDesdeCicloMs = 0;
+unsigned long ultimoSalvarDesdeCicloMs = 0;
+
+uint32_t minutosDesdeUltimoCiclo() {
+  if (minutosDesdeCicloBase == UINT32_MAX) return UINT32_MAX;
+  return minutosDesdeCicloBase + (millis() - referenciaDesdeCicloMs) / 60000UL;
+}
+
+void registrarFimDeCiclo(uint32_t duracaoS, float umidadeBase, bool esgotou) {
+  duracaoUltimoCicloS = duracaoS > 0 ? duracaoS : 1;
+  umidadeBaseFimCiclo = umidadeBase;
+  ultimoCicloEsgotou = esgotou;
+  minutosDesdeCicloBase = 0;
+  referenciaDesdeCicloMs = millis();
+  ultimoSalvarDesdeCicloMs = millis();
+  preferencias.putUInt("durUltCic", duracaoUltimoCicloS);
+  preferencias.putBool("esgUltCic", esgotou);
+  preferencias.putUInt("minDesdeCic", 0);
+}
+
+// Chamada no loop: grava o "ha quanto tempo" de vez em quando (pouca escrita na flash).
+void salvarTempoDesdeCiclo() {
+  if (minutosDesdeCicloBase == UINT32_MAX) return;
+  if (millis() - ultimoSalvarDesdeCicloMs < INTERVALO_SALVAR_DESDE_CICLO_MS) return;
+  ultimoSalvarDesdeCicloMs = millis();
+  preferencias.putUInt("minDesdeCic", minutosDesdeUltimoCiclo());
+}
+
+// Ciclos de regeneracao concluidos (base secou no automatico). Chave "ciclos" da NVS: os dois
+// firmwares (bancada e rede propria) continuam a mesma contagem na mesma placa.
 uint32_t ciclosRegeneracao = 0;
-// Referencia de vida util da silica (mesmo valor de exemplo do teste_modbus.cpp, ate ter o numero
-// real do fabricante). So aparece na pagina; o controle nao usa.
+// Referencia de vida util da silica (valor de exemplo, ate ter o numero real do fabricante). So
+// aparece na pagina; o controle nao usa.
 #define CICLOS_MAXIMOS_SILICA 5000
 
 unsigned long ultimaLeituraMs = 0;
@@ -172,9 +233,27 @@ unsigned long ultimoWifiOkMs = 0;
 // Motivo do ultimo reinicio (energia, watchdog, brownout...), lido no setup e mostrado na pagina.
 const char* motivoReinicio = "outro";
 
+// Etapa em que o programa estava, gravada numa memoria que sobrevive ao reinicio por watchdog/panic
+// (RTC_NOINIT: num liga-desliga de energia vem lixo, por isso tem assinatura e so e lida quando o
+// motivo e watchdog ou panic). Mostra no rodape do display, no Serial e em /dados ("etapaReinicio")
+// onde o loop travou.
+enum EtapaPrograma : uint32_t {
+  ETAPA_LOOP, ETAPA_REDE, ETAPA_SENSORES, ETAPA_CONTROLE, ETAPA_LCD,
+  ETAPA_PAGINA, ETAPA_DADOS, ETAPA_HISTORICO, ETAPA_CSV, ETAPA_COMANDO, ETAPA_UPDATE, TOTAL_ETAPAS
+};
+const char* NOMES_ETAPA[TOTAL_ETAPAS] = {
+  "loop", "rede", "sensores", "controle", "lcd",
+  "pagina", "dados", "historico", "csv", "comando", "update"
+};
+#define ASSINATURA_ETAPA 0xE7A00000UL
+RTC_NOINIT_ATTR uint32_t etapaAtual;
+#define MARCAR(etapa) (etapaAtual = ASSINATURA_ETAPA | (uint32_t)(etapa))
+const char* etapaWatchdog = "";  // preenchida no setup quando o reinicio foi por watchdog/panic
+
 // Codigo da ultima desconexao do WiFi (wifi_err_reason_t do ESP-IDF; ex.: 15 = handshake recusado,
 // 201 = rede nao encontrada, 202 = senha/autenticacao recusada). Vai pro Serial e pro LCD.
 volatile uint8_t ultimoMotivoWifi = 0;
+
 
 // ============================================================================
 // Sensores
@@ -191,24 +270,27 @@ struct Sensor {
   bool ok;                  // ultima leitura valida
 };
 
-// Posicao dos sensores dos estagios em sensores[] (usada pela logica de controle)
-enum IndiceSensor { E1_TOPO, E1_BASE, E2_TOPO, E2_BASE };
+// Posicao dos SHT40 em sensores[], de baixo pra cima (usada pela logica de controle e pela pagina).
+// A base e por onde sai o vapor na regeneracao: e o ultimo ponto a secar e decide o fim do ciclo.
+enum IndiceSensor { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
+// Sensor que dosa a potencia de cada metade: o mais alto dela (o ar quente desce, entao e o mais
+// perto das resistencias e o primeiro a esquentar).
+const int SENSOR_CONTROLE[TOTAL_METADES] = { S_MEIO_INFERIOR, S_TOPO };
 
-// O canal 3 do multiplexador nao esta disponivel na placa.
+// O canal 3 e 7 do multiplexador nao esta disponivel na placa.
 // O LM35 da placa (GPIO3, analogico) e lido direto no ADC, sem o mux; so tem temperatura.
 Sensor sensores[] = {
-  {"Estagio 1 - Topo",      1, TIPO_SHT40,  NAN, NAN, false},
-  {"Estagio 1 - Base",      0, TIPO_SHT40,  NAN, NAN, false},
-  {"Estagio 2 - Topo",      4, TIPO_SHT40,  NAN, NAN, false},
-  {"Estagio 2 - Base",      2, TIPO_SHT40,  NAN, NAN, false},
-  {"Ambiente - BMP180",     6, TIPO_BMP180, NAN, NAN, false},
-  {"Placa Eletronica - LM35", 0, TIPO_LM35, NAN, NAN, false},
+  {"Base",          0, TIPO_SHT40,  NAN, NAN, false},
+  {"Meio inferior", 1, TIPO_SHT40,  NAN, NAN, false},
+  {"Meio superior", 2, TIPO_SHT40,  NAN, NAN, false},
+  {"Topo",          4, TIPO_SHT40,  NAN, NAN, false},
+  {"Ambiente - BMP180",       6, TIPO_BMP180, NAN, NAN, false},
+  {"Placa Eletronica - LM35", 0, TIPO_LM35,   NAN, NAN, false},
 };
 const int TOTAL_SENSORES = sizeof(sensores) / sizeof(sensores[0]);
 int indiceProximoSensor = 0;
 // Vira true depois que o rodizio leu todos os sensores uma vez (~12 s apos ligar). Antes disso o
-// automatico nao liga nenhum estagio: um sensor ainda nao lido parece "sem leitura", e um ciclo
-// pendente de antes da queda de energia perderia a vez pro outro estagio.
+// automatico nao liga nada: um sensor ainda nao lido parece "sem leitura".
 bool leituraInicialCompleta = false;
 
 // Liga somente o canal informado no multiplexador (o registrador e sobrescrito, os demais desligam).
@@ -302,18 +384,18 @@ void lerSensor(Sensor &s) {
   s.ok = ok;
 }
 
-// Le um sensor por vez, em rodizio, para nao travar o loop lendo todos de uma vez. Com algum
-// estagio aquecendo, uma leitura sim e outra nao vai pro topo dele (a cada ~4 s em vez de ~12 s):
-// e a temperatura que o controle de potencia e os cortes acompanham.
+// Le um sensor por vez, em rodizio, para nao travar o loop lendo todos de uma vez. Com alguma
+// metade aquecendo, uma leitura sim e outra nao vai pro sensor de controle dela (a cada ~4 s em vez
+// de ~12 s): e a temperatura que o controle de potencia e os cortes acompanham.
 void atualizarProximoSensor() {
   static bool vezDoTopo = false;
   static int proximoTopo = 0;
   vezDoTopo = !vezDoTopo;
   if (vezDoTopo) {
-    for (int k = 0; k < TOTAL_ESTAGIOS; k++) {
-      int i = (proximoTopo + k) % TOTAL_ESTAGIOS;
-      if (estagioAquecendo[i]) {
-        lerSensor(sensores[i == 0 ? E1_TOPO : E2_TOPO]);
+    for (int k = 0; k < TOTAL_METADES; k++) {
+      int i = (proximoTopo + k) % TOTAL_METADES;
+      if (metadeAquecendo[i]) {
+        lerSensor(sensores[SENSOR_CONTROLE[i]]);
         proximoTopo = i + 1;
         return;
       }
@@ -362,94 +444,128 @@ void registrarHistoricoSensores() {
 }
 
 // ============================================================================
-// Controle dos estagios e da ventoinha
+// Controle das metades, do ciclo e da ventoinha
 // ============================================================================
 
-// Muda o estado de um estagio e marca quando mudou (pra "ha Xmin" na pagina). So mexe no
-// timestamp se o valor realmente mudou - chamar de novo com o mesmo valor nao reseta o relogio.
-void definirEstagio(int i, bool valor) {
-  if (estagioAquecendo[i] != valor) {
-    estagioAquecendo[i] = valor;
-    ultimaMudancaEstagioMs[i] = millis();
-    // potencia: manual liga direto em 100%; o automatico calcula no proximo controle (ate 2 s)
-    potencia[i] = (valor && modoManual) ? 1.0f : 0.0f;
-    integralPotencia[i] = 0;
-    emergencia[i] = false;
-    taxaSubida[i] = 0;
-    msRefTaxa[i] = 0;  // a velocidade de subida recomeca a ser medida
-  }
+bool leitoAquecendo();
+
+// Liga/desliga uma metade e zera o controle de potencia dela. Quando o aquecimento como um todo liga
+// ou desliga, marca o horario (pra "ha Xmin" na pagina). Chamar de novo com o mesmo valor nao mexe
+// em nada.
+void definirMetade(int i, bool valor) {
+  if (metadeAquecendo[i] == valor) return;
+  bool antes = leitoAquecendo();
+  metadeAquecendo[i] = valor;
+  if (leitoAquecendo() != antes) ultimaMudancaAquecimentoMs = millis();
+  // potencia: manual liga direto em 100%; o automatico calcula no proximo controle (ate 2 s)
+  potencia[i] = (valor && modoManual) ? 1.0f : 0.0f;
+  integralPotencia[i] = 0;
+  emergencia[i] = false;
+  taxaSubida[i] = 0;
+  msRefTaxa[i] = 0;  // a velocidade de subida recomeca a ser medida
 }
 
-bool algumEstagioAquecendo() {
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    if (estagioAquecendo[i]) return true;
-  }
-  return false;
-}
-
-bool algumCicloIncompleto() {
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    if (cicloIncompleto[i]) return true;
+bool leitoAquecendo() {
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    if (metadeAquecendo[i]) return true;
   }
   return false;
 }
 
-// Grava o ciclo em andamento do estagio (marca + tempo) na NVS.
-void salvarCiclo(int i) {
-  preferencias.putBool(CHAVE_CICLO_INCOMPLETO[i], cicloIncompleto[i]);
-  preferencias.putUInt(CHAVE_TEMPO_CICLO[i], (uint32_t)segundosCiclo[i]);
+// Liga ou desliga as 2 metades juntas (no automatico elas nunca ficam diferentes).
+void definirLeito(bool valor) {
+  for (int i = 0; i < TOTAL_METADES; i++) definirMetade(i, valor);
+}
+
+// Algum dos 4 SHT40 (com leitura valida) acima do limite de ligar.
+bool algumSensorUmido() {
+  const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
+  for (int k = 0; k < 4; k++) {
+    const Sensor &s = sensores[IDX[k]];
+    if (s.ok && s.umidadeOuPressao > limiteLigarUmidade) return true;
+  }
+  return false;
+}
+
+// Maior temperatura entre os 4 SHT40 com leitura valida (NAN se nenhum leu). O ar quente desce pela
+// silica e leva calor pra baixo: a emergencia olha todos, nao so os topos que dosam a potencia.
+float temperaturaMaximaLeito() {
+  const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
+  float maior = NAN;
+  for (int k = 0; k < 4; k++) {
+    const Sensor &s = sensores[IDX[k]];
+    if (s.ok && (isnan(maior) || s.temperatura > maior)) maior = s.temperatura;
+  }
+  return maior;
+}
+
+// Ciclo concluido: base de baixo (saida do vapor, a ultima a secar com o ar descendo) abaixo do
+// limite de desligar, e nenhum outro sensor ainda acima do limite de ligar (ex.: ciclo que comecou
+// pelo topo umido com a base ja seca nao termina na hora, so quando o topo tambem secar).
+bool leitoSeco() {
+  const Sensor &base = sensores[S_BASE];
+  return base.ok && base.umidadeOuPressao < limiteDesligarUmidade && !algumSensorUmido();
+}
+
+// Grava o ciclo em andamento (marca + tempo) na NVS.
+void salvarCiclo() {
+  preferencias.putBool(CHAVE_CICLO_INCOMPLETO, cicloIncompleto);
+  preferencias.putUInt(CHAVE_TEMPO_CICLO, (uint32_t)segundosCiclo);
 }
 
 // Ciclo terminou ou foi descartado: apaga a marca e zera o tempo.
-void encerrarCiclo(int i) {
-  cicloIncompleto[i] = false;
-  segundosCiclo[i] = 0;
-  salvarCiclo(i);
+void encerrarCiclo() {
+  cicloIncompleto = false;
+  segundosCiclo = 0;
+  salvarCiclo();
 }
 
 // Escreve nos pinos o estado atual. Chamada a cada volta do loop(): cada resistencia fica ligada
-// so a fracao potencia[] de cada janela de JANELA_POTENCIA_MS. O LED mostra o ciclo em andamento.
+// so a fracao potencia[] de cada janela de JANELA_POTENCIA_MS. Os LEDs ficam com atualizarLeds().
 void aplicarSaidas() {
   unsigned long agora = millis();
   if (agora - inicioJanelaMs >= JANELA_POTENCIA_MS) inicioJanelaMs = agora;
   unsigned long dentroDaJanela = agora - inicioJanelaMs;
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    bool ligada = estagioAquecendo[i] && dentroDaJanela < (unsigned long)(potencia[i] * JANELA_POTENCIA_MS);
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    bool ligada = metadeAquecendo[i] && dentroDaJanela < (unsigned long)(potencia[i] * JANELA_POTENCIA_MS);
     digitalWrite(PINOS_RESISTENCIA[i], ligada ? HIGH : LOW);
-    digitalWrite(PINOS_LED[i], estagioAquecendo[i] ? HIGH : LOW);
   }
   digitalWrite(PINO_VENTOINHA, ventoinhaLigada ? HIGH : LOW);
   digitalWrite(PINO_VENTOINHA2, ventoinha2Ligada ? HIGH : LOW);
 }
 
 // Corte de seguranca do modo MANUAL (teste de bancada): resistencia ligada pelo botao desliga se
-// o topo passar de temperaturaMaximaManual, caso o operador esqueca de desligar. No automatico
+// o sensor de controle da metade passar de temperaturaMaximaManual, caso o operador esqueca de
+// desligar. No automatico
 // quem cuida da temperatura e o controle de potencia (atualizarPotencia).
 void aplicarCorteManual() {
   if (!modoManual) return;
-  Sensor* sensorTopo[TOTAL_ESTAGIOS] = { &sensores[E1_TOPO], &sensores[E2_TOPO] };
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    if (!estagioAquecendo[i]) continue;
-    const Sensor &topo = *sensorTopo[i];
-    if (topo.ok && topo.temperatura > temperaturaMaximaManual) definirEstagio(i, false);
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    if (!metadeAquecendo[i]) continue;
+    const Sensor &topo = sensores[SENSOR_CONTROLE[i]];
+    if (topo.ok && topo.temperatura > temperaturaMaximaManual) definirMetade(i, false);
   }
 }
 
-// Potencia do estagio i no automatico, pela temperatura do topo (sensor na placa das resistencias):
+// Potencia da metade i no automatico, pela temperatura do sensor de controle dela
+// (SENSOR_CONTROLE: meio inferior pra metade de baixo, topo pra metade de cima):
 //  - proporcional sobre a temperatura PREVISTA (atual + velocidade de subida x TEMPO_PREVISAO_S):
 //    potencia maxima ate alvo - BANDA, caindo ate 0 no alvo; reduz antes de chegar;
 //  - integral lenta sobre a temperatura atual, que acerta a potencia que segura o alvo;
 //  - limitada a POTENCIA_MAXIMA.
-// Sem leitura do topo nao aquece; acima da emergencia corta ate cair abaixo do alvo.
+// Sem leitura do topo a metade nao aquece. Emergencia: QUALQUER um dos 4 sensores acima de
+// TEMPERATURA_EMERGENCIA corta a metade ate todos cairem abaixo do alvo (chamada pras 2 metades
+// no mesmo controle, entao as duas cortam juntas).
 void atualizarPotencia(int i, float dtSeg) {
-  if (!estagioAquecendo[i]) { potencia[i] = 0; return; }
+  if (!metadeAquecendo[i]) { potencia[i] = 0; return; }
   if (modoManual) { potencia[i] = 1.0f; return; }  // manual: liga direto (aplicarCorteManual protege)
 
-  const Sensor &topo = sensores[i == 0 ? E1_TOPO : E2_TOPO];
+  const Sensor &topo = sensores[SENSOR_CONTROLE[i]];
   if (!topo.ok) { potencia[i] = 0; return; }
 
-  if (topo.temperatura >= TEMPERATURA_EMERGENCIA) emergencia[i] = true;
-  else if (emergencia[i] && topo.temperatura < temperaturaAlvo) emergencia[i] = false;
+  float maisQuente = temperaturaMaximaLeito();  // inclui o proprio topo (ok acima)
+  if (maisQuente >= TEMPERATURA_EMERGENCIA) emergencia[i] = true;
+  else if (emergencia[i] && maisQuente < temperaturaAlvo) emergencia[i] = false;
   if (emergencia[i]) { potencia[i] = 0; return; }
 
   // velocidade de subida, medida a cada minuto
@@ -477,140 +593,147 @@ void atualizarPotencia(int i, float dtSeg) {
   potencia[i] = constrain(erro + integralPotencia[i], 0.0f, POTENCIA_MAXIMA);
 }
 
-// Controle automatico, sempre UM estagio por vez: enquanto um regenera, o outro fica de guarda.
-//  - O ciclo vai do topo umido ate a base secar; no meio a resistencia e dosada pra segurar o topo
-//    na temperatura alvo (atualizarPotencia). Temperatura nao encerra o ciclo: acima do alvo a
-//    potencia so cai, e acima da emergencia vai a zero ate esfriar.
-//  - Desliga: base abaixo do limite (ciclo concluido) ou TEMPO_MAXIMO_CICLO_S de ciclo (encerrado
-//    sem concluir; o estagio so volta a ligar depois que o topo secar).
-//  - Liga: primeiro um ciclo incompleto (o ESP reiniciou no meio dele - fica salvo na NVS), sem
-//    depender do topo estar umido de novo. Senao, um estagio com o topo umido, dando preferencia
-//    ao Estagio 1 (ver 2b). Um estagio que acabou de secar a base nao religa no mesmo ciclo.
-//  - A ventoinha liga enquanto qualquer estagio estiver aquecendo ou com ciclo incompleto.
+// Controle automatico: um ciclo so, as 2 metades (8 resistencias) sempre juntas.
+//  - Liga: primeiro um ciclo incompleto (o ESP reiniciou no meio dele - fica salvo na NVS). Senao,
+//    qualquer um dos 4 sensores acima do limite de ligar. Com a silica toda junta, aquecer so uma
+//    metade so muda a agua de lugar (a metade fria reabsorve o vapor da quente): por isso juntas.
+//  - No meio, cada metade e dosada pelo topo dela pra segurar a temperatura alvo (atualizarPotencia).
+//    Temperatura nao encerra o ciclo: acima do alvo a potencia so cai, e acima da emergencia vai a
+//    zero ate esfriar.
+//  - Desliga: leitoSeco() (base de baixo seca e nenhum sensor acima do limite de ligar) = ciclo
+//    concluido; ou TEMPO_MAXIMO_CICLO_S = encerrado sem concluir (so religa depois que nenhum sensor
+//    estiver acima do limite de ligar).
+//  - A ventoinha liga enquanto estiver aquecendo ou com ciclo incompleto, e continua mais
+//    TEMPO_POS_VENTILACAO_MS depois que o ciclo termina.
 // So considera sensores com leitura valida (ok): sensor ausente nunca liga nada.
-// No modo manual so roda o corte do manual; os dois estagios podem ficar ligados juntos.
-void controlarEstagios() {
+// No modo manual so roda o corte do manual; cada metade liga pelo seu botao.
+void controlarCiclo() {
   unsigned long agora = millis();
   float dtSeg = ultimoControlePotenciaMs ? (agora - ultimoControlePotenciaMs) / 1000.0f : 0.0f;
   ultimoControlePotenciaMs = agora;
 
   if (modoManual) {
     aplicarCorteManual();
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) atualizarPotencia(i, dtSeg);
+    for (int i = 0; i < TOTAL_METADES; i++) atualizarPotencia(i, dtSeg);
     return;
   }
 
-  Sensor* sensorTopo[TOTAL_ESTAGIOS] = { &sensores[E1_TOPO], &sensores[E2_TOPO] };
-  Sensor* sensorBase[TOTAL_ESTAGIOS] = { &sensores[E1_BASE], &sensores[E2_BASE] };
-  bool desligadoAgora[TOTAL_ESTAGIOS] = { false, false };
+  // Trava do tempo maximo: solta quando nenhum sensor estiver mais acima do limite de ligar
+  if (travaTempoMaximo && !algumSensorUmido()) travaTempoMaximo = false;
 
-  // Trava do tempo maximo: solta quando o topo do estagio secar
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    if (travaTempoMaximo[i] && sensorTopo[i]->ok && sensorTopo[i]->umidadeOuPressao < limiteLigarUmidade) {
-      travaTempoMaximo[i] = false;
-    }
-  }
-
-  // 1) Desligamentos (base seca = ciclo concluido; tempo maximo = encerrado sem concluir)
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    if (!estagioAquecendo[i]) continue;
-    const Sensor &base = *sensorBase[i];
-
-    bool baseSeca = base.ok && base.umidadeOuPressao < limiteDesligarUmidade;
-    bool tempoEsgotado = segundosCiclo[i] >= TEMPO_MAXIMO_CICLO_S;
-
-    if (baseSeca || tempoEsgotado) {
-      definirEstagio(i, false);
-      desligadoAgora[i] = true;
-      encerrarCiclo(i);  // nao e mais prioridade
-      if (baseSeca) {
+  if (leitoAquecendo()) {
+    // 1) Desligamento (concluido ou tempo maximo)
+    bool concluido = leitoSeco();
+    bool tempoEsgotado = segundosCiclo >= TEMPO_MAXIMO_CICLO_S;
+    if (concluido || tempoEsgotado) {
+      definirLeito(false);
+      registrarFimDeCiclo((uint32_t)segundosCiclo,
+                          sensores[S_BASE].ok ? sensores[S_BASE].umidadeOuPressao : NAN, !concluido);
+      encerrarCiclo();
+      posVentilando = true;  // nos dois casos sobra vapor quente no leito
+      inicioPosVentilacaoMs = agora;
+      if (concluido) {
         ciclosRegeneracao++;  // ciclo concluido: conta pra vida util da silica
         preferencias.putUInt("ciclos", ciclosRegeneracao);
       } else {
-        cicloEsgotado[i] = true;
-        travaTempoMaximo[i] = true;
+        cicloEsgotado = true;
+        travaTempoMaximo = true;
       }
     }
-  }
-
-  // 2) Partida: so se nenhum estagio estiver aquecendo e todos os sensores ja tiverem sido lidos
-  //    desde que o ESP ligou (ver leituraInicialCompleta)
-  if (leituraInicialCompleta && !algumEstagioAquecendo()) {
-    int escolhido = -1;
-
-    // 2a) Prioridade: retomar um ciclo incompleto (o controle de potencia cuida da temperatura).
-    //     Com os dois pendentes, o Estagio 1 primeiro (mesmo motivo do 2b).
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-      if (!cicloIncompleto[i] || desligadoAgora[i]) continue;
-      const Sensor &base = *sensorBase[i];
-      if (base.ok && base.umidadeOuPressao < limiteDesligarUmidade) {
-        // a base ja esta seca (ex: reboot quase no fim do ciclo): nada a retomar
-        encerrarCiclo(i);
-        continue;
-      }
-      if (sensorTopo[i]->ok) {  // sem o sensor do topo nao da pra controlar: nao bloqueia o outro
-        escolhido = i;
-        break;  // so um estagio aquece por vez
-      }
-    }
-
-    // 2b) Sem ciclo incompleto pra retomar: liga um estagio com o topo umido. Se os dois quiserem,
-    //     o Estagio 1 vai primeiro: ele e o estagio principal (o ar que o transformador puxa entra
-    //     por baixo, entao a umidade fica quase toda nele) e o Estagio 2 e reserva, raramente
-    //     molha. Custo, so quando os dois estao umidos juntos: a regeneracao do E2 depois manda a
-    //     umidade dele pro E1 recem-seco (a ventoinha sopra pra baixo), e o E1 faz mais um ciclo.
-    if (escolhido < 0) {
-      for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-        if (cicloIncompleto[i]) continue;  // esses so entram pela prioridade acima
-        if (travaTempoMaximo[i]) continue;  // encerrado pelo tempo maximo e o topo ainda nao secou
-        const Sensor &topo = *sensorTopo[i];
-        bool quer = topo.ok && topo.umidadeOuPressao > limiteLigarUmidade;
-        if (quer && !desligadoAgora[i]) {
-          escolhido = i;
-          break;
-        }
-      }
-    }
-
-    if (escolhido >= 0) {
-      definirEstagio(escolhido, true);
-      // Ciclo em andamento: se o ESP reiniciar (queda de energia) no meio, retoma com prioridade.
-      // Fica marcado ate a base secar. So no automatico - o manual nunca grava nada.
+  } else if (leituraInicialCompleta) {
+    // 2) Partida, so depois que todos os sensores ja foram lidos desde que o ESP ligou
+    //    (ver leituraInicialCompleta)
+    if (cicloIncompleto && leitoSeco()) encerrarCiclo();  // reboot quase no fim: nada a retomar
+    bool retomar = cicloIncompleto;
+    bool novo = !cicloIncompleto && !travaTempoMaximo && algumSensorUmido();
+    if (retomar || novo) {
+      definirLeito(true);
       // Ciclo retomado continua contando o tempo de antes; ciclo novo comeca do zero.
-      if (!cicloIncompleto[escolhido]) {
-        cicloIncompleto[escolhido] = true;
-        segundosCiclo[escolhido] = 0;
-        cicloEsgotado[escolhido] = false;
-        salvarCiclo(escolhido);
+      if (novo) {
+        cicloIncompleto = true;
+        segundosCiclo = 0;
+        cicloEsgotado = false;
+        salvarCiclo();
       }
     }
   }
 
-  // 3) Potencia de cada estagio, tempo do ciclo e ventoinha (as saidas sao escritas no loop, por
+  // 3) Potencia de cada metade, tempo do ciclo e ventoinha (as saidas sao escritas no loop, por
   //    aplicarSaidas)
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    atualizarPotencia(i, dtSeg);
-    if (estagioAquecendo[i]) {
-      float antes = segundosCiclo[i];
-      // limitado: depois de uma pausa (sem WiFi, OTA) o dtSeg vem grande e nao e tempo de ciclo
-      segundosCiclo[i] += min(dtSeg, 10.0f);
-      if ((uint32_t)(segundosCiclo[i] / INTERVALO_SALVAR_TEMPO_CICLO_S) !=
-          (uint32_t)(antes / INTERVALO_SALVAR_TEMPO_CICLO_S)) {
-        salvarCiclo(i);
-      }
+  for (int i = 0; i < TOTAL_METADES; i++) atualizarPotencia(i, dtSeg);
+  if (leitoAquecendo()) {
+    float antes = segundosCiclo;
+    // limitado: depois de uma pausa (sem WiFi, OTA) o dtSeg vem grande e nao e tempo de ciclo
+    segundosCiclo += min(dtSeg, 10.0f);
+    if ((uint32_t)(segundosCiclo / INTERVALO_SALVAR_TEMPO_CICLO_S) !=
+        (uint32_t)(antes / INTERVALO_SALVAR_TEMPO_CICLO_S)) {
+      salvarCiclo();
     }
   }
-  ventoinhaLigada = algumEstagioAquecendo() || algumCicloIncompleto();
+  // pos-ventilacao acaba no tempo, ou antes se um ciclo novo comecar (a ventoinha segue pelo ciclo)
+  if (posVentilando && (agora - inicioPosVentilacaoMs >= TEMPO_POS_VENTILACAO_MS || leitoAquecendo())) {
+    posVentilando = false;
+  }
+  ventoinhaLigada = leitoAquecendo() || cicloIncompleto || posVentilando;
 }
 
 // ============================================================================
 // Rotas da pagina
 // ============================================================================
 
-// Pagina principal: include/pagina_web.h (mesmo visual do painel Modbus). send_P manda direto da
-// flash em pedacos - a pagina tem ~120 KB e nao cabe bem copiada inteira pra RAM.
+// Envio de respostas grandes sem travar o loop. O TCP do ESP guarda ~5,7 KB por conexao. Depois de
+// ~2,5 h ligado o /historico (pedido pela pagina a cada 30 s) passa disso, e se o aparelho para de
+// responder no meio (PC que entra em repouso, celular que bloqueia ou sai da rede) cada escrita do
+// WiFiClient espera ate 10 s, 3 escritas por pedaco: o loop parava 30 s ou mais e o watchdog
+// reiniciava o ESP (visto na bancada: uma vez por dia, ~4-5 h depois de ligar). Agora cada pedaco so
+// e escrito se o socket aceitar dados em ate ESPERA_ENVIO_MS; senao a resposta e abandonada (a pagina
+// pede de novo no proximo ciclo). Quando o socket aceita, cabem pelo menos ~2,8 KB: pedacos de ate
+// 2 KB vao inteiros, sem esperar.
+#define ESPERA_ENVIO_MS 2000
+#define TAMANHO_PEDACO_PAGINA 2048
+bool respostaAbortada = false;
+
+bool clienteAceitaDados() {
+  if (respostaAbortada) return false;
+  esp_task_wdt_reset();
+  WiFiClient cliente = server.client();
+  int fd = cliente.fd();
+  if (fd < 0 || !cliente.connected()) {
+    respostaAbortada = true;
+    return false;
+  }
+  fd_set conjunto;
+  FD_ZERO(&conjunto);
+  FD_SET(fd, &conjunto);
+  struct timeval espera = { ESPERA_ENVIO_MS / 1000, (ESPERA_ENVIO_MS % 1000) * 1000 };
+  if (select(fd + 1, NULL, &conjunto, NULL, &espera) <= 0) {
+    respostaAbortada = true;
+    // Fecha a conexao (shutdown, sem close: o WiFiClient ainda e dono do socket). Sem isso o
+    // WebServer, ao terminar o handler, ainda manda o fim da resposta em pedacos (_finalizeResponse)
+    // e essas escritas esperariam os mesmos 10 s cada; com o socket fechado elas falham na hora.
+    shutdown(fd, SHUT_RDWR);
+    Serial.println("Envio abandonado: o aparelho parou de receber");
+    return false;
+  }
+  return true;
+}
+
+// Manda um pedaco (tamanho 0 = fim da resposta em pedacos) se o aparelho estiver recebendo.
+void enviarPedaco(const char* dados, size_t tamanho) {
+  if (clienteAceitaDados()) server.sendContent(dados, tamanho);
+}
+
+// Pagina principal: include/pagina_web.h (mesmo visual do painel Modbus). Vai direto da flash em
+// pedacos (a pagina tem ~120 KB), cada um so quando o aparelho estiver recebendo (ver enviarPedaco).
 void handleRaiz() {
-  server.send_P(200, "text/html", PAGINA_HTML);
+  MARCAR(ETAPA_PAGINA);
+  respostaAbortada = false;
+  const size_t total = sizeof(PAGINA_HTML) - 1;  // ESP32: a flash e lida direto (PROGMEM e so atributo)
+  server.setContentLength(total);
+  server.send(200, "text/html", "");
+  for (size_t pos = 0; pos < total && !respostaAbortada; pos += TAMANHO_PEDACO_PAGINA) {
+    enviarPedaco(PAGINA_HTML + pos, min((size_t)TAMANHO_PEDACO_PAGINA, total - pos));
+  }
 }
 
 const char* boolJson(bool valor) {
@@ -626,11 +749,12 @@ const char* nomeTipoSensor(const Sensor &s) {
 // GET /dados - estado atual em JSON (as chaves sao o contrato com o JavaScript da pagina).
 // Sensor sem leitura valida vai com 0, pois NaN nao e JSON valido.
 void handleDados() {
+  MARCAR(ETAPA_DADOS);
   char json[2048];
   int pos = 0;
 
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "{\"modoManual\":%s,\"limites\":{\"ligar\":%.1f,\"desligar\":%.1f,\"temp\":%.1f,\"alvo\":%.1f},\"extras\":[",
+    "{\"modoManual\":%s,\"limites\":{\"ligar\":%.1f,\"desligar\":%.1f,\"temp\":%.1f,\"alvo\":%.1f},\"sensores\":[",
     boolJson(modoManual), limiteLigarUmidade, limiteDesligarUmidade, temperaturaMaximaManual, temperaturaAlvo);
   for (int i = 0; i < TOTAL_SENSORES; i++) {
     const Sensor &s = sensores[i];
@@ -646,23 +770,33 @@ void handleDados() {
     "\"ventoinhas\":[{\"nome\":\"Ventoinha 1\",\"ligada\":%s},{\"nome\":\"Ventoinha 2\",\"ligada\":%s}],",
     boolJson(ventoinhaLigada), boolJson(ventoinha2Ligada));
 
-  // potencia: % da janela em que a resistencia fica ligada agora (0 se emergencia ou sem leitura).
-  // tempoCicloSeg: tempo do ciclo em andamento (sobrevive a reboot); esgotado: ultimo ciclo
-  // encerrado pelo tempo maximo.
-  pos += snprintf(json + pos, sizeof(json) - pos, "\"estagios\":[");
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    pos += snprintf(json + pos, sizeof(json) - pos,
-      "%s{\"nome\":\"Estagio %d\",\"aquecendo\":%s,\"desdeSeg\":%lu,\"potencia\":%d,\"emergencia\":%s,"
-      "\"tempoCicloSeg\":%lu,\"esgotado\":%s}",
-      (i > 0 ? "," : ""), i + 1, boolJson(estagioAquecendo[i]), (millis() - ultimaMudancaEstagioMs[i]) / 1000,
-      estagioAquecendo[i] ? (int)(potencia[i] * 100 + 0.5f) : 0, boolJson(emergencia[i]),
-      (unsigned long)segundosCiclo[i], boolJson(cicloEsgotado[i]));
+  // Ciclo (um so, das 2 metades juntas). desdeSeg: desde que o aquecimento ligou ou desligou;
+  // tempoSeg: tempo do ciclo em andamento (sobrevive a reboot); pendente: ciclo a retomar;
+  // esgotado: ultimo ciclo encerrado pelo tempo maximo; posVentilacaoSeg: quanto falta da
+  // ventilacao depois do ciclo (0 = nao esta ventilando); ultimo*: o ultimo ciclo terminado
+  // (ultimoHaMin = -1: ainda nao houve ciclo nesta placa).
+  unsigned long restaVentilacao = 0;
+  if (posVentilando) {
+    unsigned long passado = millis() - inicioPosVentilacaoMs;
+    if (passado < TEMPO_POS_VENTILACAO_MS) restaVentilacao = (TEMPO_POS_VENTILACAO_MS - passado) / 1000;
   }
-  pos += snprintf(json + pos, sizeof(json) - pos, "],");
-
+  uint32_t haMin = minutosDesdeUltimoCiclo();
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "\"cicloIncompleto\":[%s,%s],\"ciclos\":%lu,",
-    boolJson(cicloIncompleto[0]), boolJson(cicloIncompleto[1]), (unsigned long)ciclosRegeneracao);
+    "\"ciclo\":{\"aquecendo\":%s,\"desdeSeg\":%lu,\"pendente\":%s,\"tempoSeg\":%lu,\"esgotado\":%s,"
+    "\"posVentilacaoSeg\":%lu,\"ultimoDuracaoSeg\":%lu,\"ultimoHaMin\":%ld},",
+    boolJson(leitoAquecendo()), (millis() - ultimaMudancaAquecimentoMs) / 1000, boolJson(cicloIncompleto),
+    (unsigned long)segundosCiclo, boolJson(cicloEsgotado), restaVentilacao,
+    (unsigned long)duracaoUltimoCicloS, haMin == UINT32_MAX ? -1L : (long)haMin);
+
+  // Metades. potencia: % da janela em que o grupo fica ligado agora (0 em emergencia ou sem leitura).
+  pos += snprintf(json + pos, sizeof(json) - pos, "\"metades\":[");
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    pos += snprintf(json + pos, sizeof(json) - pos,
+      "%s{\"nome\":\"%s\",\"ligada\":%s,\"potencia\":%d,\"emergencia\":%s}",
+      (i > 0 ? "," : ""), NOMES_METADE[i], boolJson(metadeAquecendo[i]),
+      metadeAquecendo[i] ? (int)(potencia[i] * 100 + 0.5f) : 0, boolJson(emergencia[i]));
+  }
+  pos += snprintf(json + pos, sizeof(json) - pos, "],\"ciclos\":%lu,", (unsigned long)ciclosRegeneracao);
 
   // Referencias do controle: a pagina desenha o termometro, as linhas dos graficos e o anel de
   // ciclos com elas (nao com valores fixos no HTML). tempReliga = alvo, tempCorte = emergencia.
@@ -671,8 +805,8 @@ void handleDados() {
     TEMPERATURA_EMERGENCIA, temperaturaAlvo, CICLOS_MAXIMOS_SILICA, (unsigned long)TEMPO_MAXIMO_CICLO_S);
 
   pos += snprintf(json + pos, sizeof(json) - pos,
-    "\"ip\":\"%s\",\"rssi\":%d,\"uptime\":%lu,\"reinicio\":\"%s\",\"compilado\":\"%s %s\"}",
-    WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() / 1000, motivoReinicio,
+    "\"ip\":\"%s\",\"rssi\":%d,\"uptime\":%lu,\"reinicio\":\"%s\",\"etapaReinicio\":\"%s\",\"compilado\":\"%s %s\"}",
+    WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() / 1000, motivoReinicio, etapaWatchdog,
     __DATE__, __TIME__);  // data/hora da compilacao: mostra na pagina qual firmware esta gravado
 
   server.send(200, "application/json", json);
@@ -685,8 +819,9 @@ static char blocoHistorico[1024];
 static int posBlocoHistorico = 0;
 
 void escreverHistorico(const char* formato, ...) {
+  if (respostaAbortada) return;
   if (posBlocoHistorico > (int)sizeof(blocoHistorico) - 128) {
-    server.sendContent(blocoHistorico, posBlocoHistorico);
+    enviarPedaco(blocoHistorico, posBlocoHistorico);
     posBlocoHistorico = 0;
   }
   int livre = sizeof(blocoHistorico) - posBlocoHistorico;
@@ -698,6 +833,8 @@ void escreverHistorico(const char* formato, ...) {
 }
 
 void handleHistorico() {
+  MARCAR(ETAPA_HISTORICO);
+  respostaAbortada = false;
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
   posBlocoHistorico = 0;
@@ -717,8 +854,8 @@ void handleHistorico() {
   }
   escreverHistorico("]}");
 
-  if (posBlocoHistorico > 0) server.sendContent(blocoHistorico, posBlocoHistorico);
-  server.sendContent("");  // fim da resposta em pedacos
+  if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
+  enviarPedaco("", 0);  // fim da resposta em pedacos
 }
 
 // GET /historico.csv - o mesmo historico do /historico (RAM, ultimos HIST_TAMANHO pontos de cada
@@ -726,28 +863,31 @@ void handleHistorico() {
 // atual: HIST_TAMANHO * HIST_INTERVALO_MS) - nao ha cartao SD nem RTC neste firmware de teste,
 // entao "segundos_atras" e relativo a agora, nao um horario real.
 void handleExportarCSV() {
+  MARCAR(ETAPA_CSV);
+  respostaAbortada = false;
   server.sendHeader("Content-Disposition", "attachment; filename=historico.csv");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv", "");
-  server.sendContent("sensor;tipo;segundos_atras;temperatura_C;umidade_pct_ou_pressao_Pa\n");
-
-  char linha[96];
+  posBlocoHistorico = 0;  // usa o mesmo bloco do /historico: pedacos de ~1 KB pelo envio seguro
+  escreverHistorico("sensor;tipo;segundos_atras;temperatura_C;umidade_pct_ou_pressao_Pa\n");
   for (int idx = 0; idx < TOTAL_SENSORES; idx++) {
     int n = histQuantidade[idx];
     for (int i = 0; i < n; i++) {
       unsigned long segAtras = (unsigned long)(n - 1 - i) * (HIST_INTERVALO_MS / 1000);
-      snprintf(linha, sizeof(linha), "%s;%s;%lu;%.2f;%.2f\n",
+      escreverHistorico("%s;%s;%lu;%.2f;%.2f\n",
         sensores[idx].nome, nomeTipoSensor(sensores[idx]), segAtras,
         histTemperatura[idx][i], histUmidadePressao[idx][i]);
-      server.sendContent(linha);
     }
   }
+  if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
+  enviarPedaco("", 0);  // fim da resposta em pedacos
 }
 
-// GET /saida-manual?id=<0|1|2|3>&estado=<0|1> - liga/desliga Estagio 1 (0), Estagio 2 (1),
-// Ventoinha 1 (2) ou Ventoinha 2 (3). Estagios e Ventoinha 1 so no modo manual; a Ventoinha 2
+// GET /saida-manual?id=<0|1|2|3>&estado=<0|1> - liga/desliga a metade de baixo (0), a metade de
+// cima (1), a Ventoinha 1 (2) ou a Ventoinha 2 (3). Metades e Ventoinha 1 so no modo manual; a Ventoinha 2
 // (teste) nos dois modos.
 void handleSaidaManual() {
+  MARCAR(ETAPA_COMANDO);
   if (!server.hasArg("id") || !server.hasArg("estado")) {
     server.send(400, "text/plain", "faltando id ou estado");
     return;
@@ -764,7 +904,7 @@ void handleSaidaManual() {
   switch (id) {
     case 0:
     case 1:
-      definirEstagio(id, ligar);
+      definirMetade(id, ligar);
       break;
     case 2:
       ventoinhaLigada = ligar;
@@ -783,6 +923,7 @@ void handleSaidaManual() {
 
 // GET /modo?manual=<0|1> - troca entre automatico (0) e manual (1).
 void handleModo() {
+  MARCAR(ETAPA_COMANDO);
   if (!server.hasArg("manual")) {
     server.send(400, "text/plain", "faltando manual");
     return;
@@ -790,9 +931,9 @@ void handleModo() {
   bool novoManual = server.arg("manual").toInt() != 0;
 
   // Ao voltar para o automatico, parte de um estado limpo (tudo desligado): assim nunca sobram os
-  // dois estagios ligados do manual, e nenhum cronometro antigo.
+  // metades ligadas do manual, e nenhum cronometro antigo.
   if (modoManual && !novoManual) {
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) definirEstagio(i, false);
+    for (int i = 0; i < TOTAL_METADES; i++) definirMetade(i, false);
     ventoinhaLigada = false;
     aplicarSaidas();  // a ventoinha 2 (teste) nao e mexida pela troca de modo
   }
@@ -800,11 +941,10 @@ void handleModo() {
   // Entrar no manual descarta ciclos pendentes: quem mexe na bancada assume o controle, e o
   // automatico nao deve retomar sozinho um ciclo antigo ao voltar.
   if (!modoManual && novoManual) {
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-      encerrarCiclo(i);
-      cicloEsgotado[i] = false;
-      travaTempoMaximo[i] = false;
-    }
+    encerrarCiclo();
+    cicloEsgotado = false;
+    travaTempoMaximo = false;
+    posVentilando = false;  // no manual a ventoinha e do operador
   }
 
   modoManual = novoManual;
@@ -814,6 +954,7 @@ void handleModo() {
 // GET /limites?ligar=&desligar=&temp= - altera e salva os limites do controle automatico.
 // So no modo manual, para nao mexer em limite de seguranca com o automatico rodando.
 void handleLimites() {
+  MARCAR(ETAPA_COMANDO);
   if (!modoManual) {
     server.send(409, "text/plain", "so e possivel alterar os limites no modo manual");
     return;
@@ -852,6 +993,7 @@ void handleLimites() {
 // GET /alvo?temp= - temperatura alvo do controle de potencia (topo). Vale em qualquer modo, pra
 // ajustar durante um ciclo sem precisar interromper; a emergencia continua fixa no firmware.
 void handleAlvo() {
+  MARCAR(ETAPA_COMANDO);
   if (!server.hasArg("temp")) {
     server.send(400, "text/plain", "faltando temp");
     return;
@@ -907,10 +1049,11 @@ void handleUpdatePagina() {
 // recebido avisa o watchdog (WiFi lento no campo passaria dos 30 s). Se falhar, o loop volta e
 // aplicarSaidas() restaura o estado.
 void handleUpdateUpload() {
+  MARCAR(ETAPA_UPDATE);
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     Serial.printf("OTA: iniciando gravacao de %s\n", upload.filename.c_str());
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) digitalWrite(PINOS_RESISTENCIA[i], LOW);
+    for (int i = 0; i < TOTAL_METADES; i++) digitalWrite(PINOS_RESISTENCIA[i], LOW);
     digitalWrite(PINO_VENTOINHA, LOW);
     digitalWrite(PINO_VENTOINHA2, LOW);
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -993,41 +1136,186 @@ void lcdLinha(uint8_t linha, const String &texto) {
   lcd.print(s);
 }
 
-void lcdLinhaSensor(uint8_t linha, const Sensor &s) {
-  if (!s.ok) {
-    lcdLinha(linha, String(s.nome) + ": sem sensor");
-  } else if (s.tipo != TIPO_SHT40) {
-    lcdLinha(linha, String(s.nome) + " " + String(s.temperatura, 1) + "C");
-  } else {
-    lcdLinha(linha, String(s.nome) + " " + String(s.temperatura, 1) + "C " +
-                    String(s.umidadeOuPressao, 0) + "%");
+// Rodape: IP no hotspot (o IP pode mudar; assim da pra achar a pagina sem computador). Sem WiFi
+// vira alarme, com o codigo do motivo (wifi_err_reason_t: 201 = rede nao encontrada, 202 = senha).
+int itensRede(String itens[], int n) {
+  if (WiFi.status() == WL_CONNECTED) itens[n++] = "IP " + WiFi.localIP().toString();
+  return n;
+}
+bool alertaRede() {
+  return WiFi.status() != WL_CONNECTED;
+}
+String textoAlertaRede() {
+  return "ALERTA sem WiFi " + String(ultimoMotivoWifi);
+}
+
+// Tela do secador. Linhas 0-2 mudam com a situacao (repouso, regenerando, ventilando, manual);
+// a linha 3 (rodape) alterna a cada INTERVALO_RODAPE_MS entre a rede e os ciclos feitos, e com
+// alarme ativo alterna so entre os alarmes. Detalhe de cada sensor fica na pagina web.
+#define INTERVALO_RODAPE_MS 3000
+#define TEMPERATURA_PLACA_ALERTA 70.0f   // LM35 da placa (caixa no sol, ventilacao ruim)
+
+// "1h52"
+String duracaoHM(uint32_t seg) {
+  char b[12];
+  snprintf(b, sizeof(b), "%luh%02lu", (unsigned long)(seg / 3600), (unsigned long)((seg / 60) % 60));
+  return b;
+}
+
+// "25min", "3h", "4d"; "--" sem referencia
+String haQuanto(uint32_t minutos) {
+  if (minutos == UINT32_MAX) return "--";
+  if (minutos < 60) return String(minutos) + "min";
+  if (minutos < 48UL * 60UL) return String(minutos / 60) + "h";
+  return String(minutos / (24UL * 60UL)) + "d";
+}
+
+String tempCurta(const Sensor &s) {
+  return s.ok ? String((int)lroundf(s.temperatura)) : String("--");
+}
+
+String umidCurta(const Sensor &s) {
+  return s.ok ? String((int)lroundf(s.umidadeOuPressao)) + "%" : String("--");
+}
+
+// texto a esquerda e a direita na mesma linha de 20
+String alinhar(const String &esq, const String &dir) {
+  String r = esq;
+  while (r.length() + dir.length() < 20) r += ' ';
+  return r + dir;
+}
+
+// Alarmes ativos, primeiro as falhas:
+//  - FALHA = algo nao funciona (LED vermelho fixo): temperatura de emergencia, sensor sem leitura,
+//    placa quente;
+//  - ALERTA = funciona, mas precisa de atencao (LED vermelho piscando): ultimo ciclo esgotou o tempo
+//    sem secar, sem WiFi (so no hotspot).
+// O texto vai pro rodape do display. Com lista == nullptr so marca falha/alerta (pro LED, a cada volta
+// do loop, sem montar texto).
+void verificarAlarmes(String *lista, int maximo, int &n, bool &falha, bool &alerta) {
+  n = 0;
+  falha = false;
+  alerta = false;
+  auto marcar = [&](bool ehFalha) -> bool {  // true = montar o texto
+    if (ehFalha) falha = true; else alerta = true;
+    return lista != nullptr && n < maximo;
+  };
+
+  if (emergencia[0] || emergencia[1]) {
+    if (marcar(true)) lista[n++] = "FALHA temp. >" + String((int)TEMPERATURA_EMERGENCIA) + "C";
+  }
+  if (leituraInicialCompleta) {
+    const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
+    const char* NOME[] = { "base", "meio inf", "meio sup", "topo" };
+    for (int k = 0; k < 4; k++) {
+      if (!sensores[IDX[k]].ok && marcar(true)) lista[n++] = String("FALHA sens. ") + NOME[k];
+    }
+  }
+  for (int i = 0; i < TOTAL_SENSORES; i++) {
+    const Sensor &s = sensores[i];
+    if (s.tipo == TIPO_LM35 && s.ok && s.temperatura >= TEMPERATURA_PLACA_ALERTA) {
+      if (marcar(true)) lista[n++] = "FALHA placa " + String((int)s.temperatura) + "C";
+    }
+  }
+  if (cicloEsgotado) {
+    if (marcar(false)) lista[n++] = "ALERTA ciclo esgotou";
+  }
+  if (alertaRede()) {
+    if (marcar(false)) lista[n++] = textoAlertaRede();
   }
 }
 
-// Linha 0: modo. Linhas 1-2: dois sensores em rodizio. Linha 3: estagios e ventoinha.
-// IP e sinal WiFi ficam so na pagina web.
+// LEDs, a cada volta do loop: amarelo aceso enquanto aquece (automatico ou manual); vermelho fixo
+// com FALHA, piscando (1 Hz) com ALERTA. Falha tem prioridade.
+void atualizarLeds() {
+  int n;
+  bool falha, alerta;
+  verificarAlarmes(nullptr, 0, n, falha, alerta);
+  bool piscaAceso = (millis() / 500) % 2 == 0;
+  digitalWrite(PINO_LED_AQUECENDO, leitoAquecendo() ? HIGH : LOW);
+  digitalWrite(PINO_LED_ALARME, (falha || (alerta && piscaAceso)) ? HIGH : LOW);
+}
+
+// Teste dos LEDs ao ligar: acende um de cada vez, com o nome e o pino no display, pra conferir se a
+// cor bate (ver PINO_LED_AQUECENDO / PINO_LED_ALARME).
+void testarLeds() {
+  const int PINOS[] = { PINO_LED_AQUECENDO, PINO_LED_ALARME };
+  const char* NOMES[] = { "Teste LED AMARELO", "Teste LED VERMELHO" };
+  for (int k = 0; k < 2; k++) {
+    lcdLinha(1, NOMES[k]);
+    lcdLinha(2, "(GPIO " + String(PINOS[k]) + ")");
+    digitalWrite(PINOS[k], HIGH);
+    delay(2000);
+    digitalWrite(PINOS[k], LOW);
+    esp_task_wdt_reset();
+  }
+  lcdLinha(1, "");
+  lcdLinha(2, "");
+}
+
+String rodape() {
+  unsigned long vez = millis() / INTERVALO_RODAPE_MS;
+  String alarmes[8];
+  int na;
+  bool falha, alerta;
+  verificarAlarmes(alarmes, 8, na, falha, alerta);
+  if (na > 0) return alarmes[vez % na];
+  String itens[4];
+  int n = itensRede(itens, 0);
+  itens[n++] = "Ciclos feitos: " + String(ciclosRegeneracao);
+  if (etapaWatchdog[0]) itens[n++] = String("Reinicio WDT: ") + etapaWatchdog;
+  return itens[vez % n];
+}
+
 void atualizarLCD() {
   if (millis() - ultimoLcdMs < INTERVALO_LCD_MS) return;
   ultimoLcdMs = millis();
 
-  // sem WiFi a linha 0 mostra o motivo (diagnostico no campo, sem computador)
-  if (WiFi.status() == WL_CONNECTED) {
-    lcdLinha(0, "Secador - " + String(modoManual ? "MANUAL" : "AUTOMATICO"));
+  const Sensor &controleBaixo = sensores[SENSOR_CONTROLE[0]];
+  const Sensor &controleCima = sensores[SENSOR_CONTROLE[1]];
+  const Sensor &base = sensores[S_BASE];
+  String l0, l1, l2;
+
+  if (modoManual) {
+    l0 = "MANUAL (pela pagina)";
+    l1 = String("Baixo ") + (metadeAquecendo[0] ? "ON " : "OFF") + "  Cima " + (metadeAquecendo[1] ? "ON" : "OFF");
+    l2 = String("Vent ") + (ventoinhaLigada ? "ON " : "OFF") + "  T " + tempCurta(controleBaixo) + "/" +
+         tempCurta(controleCima) + "C";
+  } else if (leitoAquecendo()) {
+    // T e Pot: metade de baixo / metade de cima (T = sensor de controle de cada uma)
+    l0 = alinhar("REGENERANDO", duracaoHM((uint32_t)segundosCiclo));
+    l1 = "T " + tempCurta(controleBaixo) + "/" + tempCurta(controleCima) + "C  Pot " +
+         String((int)(potencia[0] * 100 + 0.5f)) + "/" + String((int)(potencia[1] * 100 + 0.5f)) + "%";
+    l2 = "Base " + umidCurta(base) + " (fim " + String((int)lroundf(limiteDesligarUmidade)) + "%)";
+  } else if (posVentilando) {
+    unsigned long passado = millis() - inicioPosVentilacaoMs;
+    unsigned long resta = passado < TEMPO_POS_VENTILACAO_MS ? (TEMPO_POS_VENTILACAO_MS - passado) / 1000 : 0;
+    char relogio[8];
+    snprintf(relogio, sizeof(relogio), "%lu:%02lu", resta / 60, resta % 60);
+    l0 = alinhar("VENTILANDO", relogio);
+    l1 = ultimoCicloEsgotou ? "Ciclo esgotou tempo" : "Ciclo concluido";
+    l2 = "Durou " + duracaoHM(duracaoUltimoCicloS) +
+         (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
   } else {
-    lcdLinha(0, "Sem WiFi - motivo " + String(ultimoMotivoWifi));
+    l0 = "AUTOMATICO   Repouso";
+    // sensor mais umido x limite de ligar: quanto falta pra regenerar
+    float maior = NAN;
+    const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
+    for (int k = 0; k < 4; k++) {
+      const Sensor &s = sensores[IDX[k]];
+      if (s.ok && (isnan(maior) || s.umidadeOuPressao > maior)) maior = s.umidadeOuPressao;
+    }
+    if (!leituraInicialCompleta) l1 = "Lendo sensores...";
+    else if (isnan(maior)) l1 = "Umid --";
+    else l1 = "Umid " + String((int)lroundf(maior)) + "% liga a " + String((int)lroundf(limiteLigarUmidade)) + "%";
+    if (duracaoUltimoCicloS == 0) l2 = "Nenhum ciclo ainda";
+    else l2 = "Ultimo " + duracaoHM(duracaoUltimoCicloS) + " ha " + haQuanto(minutosDesdeUltimoCiclo());  // "Ultimo 1h52 ha 25min"
   }
 
-  int ultimoLido = (indiceProximoSensor + TOTAL_SENSORES - 1) % TOTAL_SENSORES;
-  lcdLinhaSensor(1, sensores[ultimoLido]);
-  lcdLinhaSensor(2, sensores[(ultimoLido + 1) % TOTAL_SENSORES]);
-
-  // estagio aquecendo mostra a potencia (ex.: "E1:42%"), parado mostra OFF
-  String estado[TOTAL_ESTAGIOS];
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    estado[i] = estagioAquecendo[i] ? String((int)(potencia[i] * 100 + 0.5f)) + "%" : "OFF";
-  }
-  lcdLinha(3, "E1:" + estado[0] + " E2:" + estado[1] +
-              " V:" + String(ventoinhaLigada ? "1" : "0") + String(ventoinha2Ligada ? "1" : "0"));
+  lcdLinha(0, l0);
+  lcdLinha(1, l1);
+  lcdLinha(2, l2);
+  lcdLinha(3, rodape());
 }
 
 // ============================================================================
@@ -1118,13 +1406,19 @@ const char* lerMotivoReinicio() {
 }
 
 void setup() {
-  ultimaMudancaEstagioMs[0] = millis();
-  ultimaMudancaEstagioMs[1] = millis();
+  ultimaMudancaAquecimentoMs = millis();
 
   Serial.begin(115200);
   delay(500);
   motivoReinicio = lerMotivoReinicio();
   Serial.printf("Motivo do reinicio: %s\n", motivoReinicio);
+  bool reinicioPorTravamento = strcmp(motivoReinicio, "watchdog") == 0 || strcmp(motivoReinicio, "panic") == 0;
+  if (reinicioPorTravamento && (etapaAtual & 0xFFF00000UL) == ASSINATURA_ETAPA &&
+      (etapaAtual & 0xFFFFFUL) < TOTAL_ETAPAS) {
+    etapaWatchdog = NOMES_ETAPA[etapaAtual & 0xFFFFFUL];
+    Serial.printf("Travou na etapa: %s\n", etapaWatchdog);
+  }
+  MARCAR(ETAPA_LOOP);
   Wire.begin(40, 41);  // SDA=IO40, SCL=IO41
 
   inicializarWatchdog();
@@ -1141,28 +1435,33 @@ void setup() {
   // Ciclo em andamento sobrevive a reboot: se o ESP caiu no meio de um ciclo, a prioridade de
   // retomada nao se perde (mas a resistencia em si comeca sempre desligada abaixo, por seguranca -
   // so a prioridade e restaurada).
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
-    cicloIncompleto[i] = preferencias.getBool(CHAVE_CICLO_INCOMPLETO[i], false);
-    segundosCiclo[i] = cicloIncompleto[i] ? preferencias.getUInt(CHAVE_TEMPO_CICLO[i], 0) : 0;
-  }
+  cicloIncompleto = preferencias.getBool(CHAVE_CICLO_INCOMPLETO, false);
+  segundosCiclo = cicloIncompleto ? preferencias.getUInt(CHAVE_TEMPO_CICLO, 0) : 0;
   ciclosRegeneracao = preferencias.getUInt("ciclos", 0);
+  duracaoUltimoCicloS = preferencias.getUInt("durUltCic", 0);
+  ultimoCicloEsgotou = preferencias.getBool("esgUltCic", false);
+  minutosDesdeCicloBase = preferencias.getUInt("minDesdeCic", UINT32_MAX);
+  referenciaDesdeCicloMs = millis();
+  ultimoSalvarDesdeCicloMs = millis();
 
   // Tudo desligado ao iniciar
-  for (int i = 0; i < TOTAL_ESTAGIOS; i++) {
+  for (int i = 0; i < TOTAL_METADES; i++) {
     pinMode(PINOS_RESISTENCIA[i], OUTPUT);
-    pinMode(PINOS_LED[i], OUTPUT);
   }
   pinMode(PINO_VENTOINHA, OUTPUT);
+  pinMode(PINO_LED_AQUECENDO, OUTPUT);
+  pinMode(PINO_LED_ALARME, OUTPUT);
   pinMode(PINO_VENTOINHA2, OUTPUT);
   aplicarSaidas();
 
   lcd.init();
   lcd.backlight();
   lcd.clear();
-  lcdLinha(0, "Secador Regen - Teste");
+  lcdLinha(0, "Secador Regenerativo");
+  testarLeds();
   lcdLinha(1, "Conectando WiFi...");
 
-  Serial.println("=== TESTE WIFI / SERVIDOR (4x SHT40 + BMP180) ===");
+  Serial.println("=== SECADOR REGENERATIVO - BANCADA / HOTSPOT (4x SHT40 + BMP180, 8 resistencias) ===");
   Serial.print("Conectando no hotspot: ");
   Serial.println(SSID_HOTSPOT);
 
@@ -1216,6 +1515,7 @@ void loop() {
   // Sempre, independente do WiFi - so cuida de travamento de codigo de verdade (I2C travado,
   // sensor sem responder, etc.).
   esp_task_wdt_reset();
+  MARCAR(ETAPA_REDE);
 
   bool wifiOk = WiFi.status() == WL_CONNECTED;
   if (wifiOk) ultimoWifiOkMs = millis();
@@ -1236,12 +1536,14 @@ void loop() {
 
   if (millis() - ultimaLeituraMs > INTERVALO_LEITURA_MS) {
     ultimaLeituraMs = millis();
+    MARCAR(ETAPA_SENSORES);
     atualizarProximoSensor();
-    if (!semSupervisao) controlarEstagios();
+    MARCAR(ETAPA_CONTROLE);
+    if (!semSupervisao) controlarCiclo();
   }
 
   if (semSupervisao) {
-    for (int i = 0; i < TOTAL_ESTAGIOS; i++) definirEstagio(i, false);
+    for (int i = 0; i < TOTAL_METADES; i++) definirMetade(i, false);
     ventoinhaLigada = false;
     ventoinha2Ligada = false;
   }
@@ -1252,5 +1554,9 @@ void loop() {
     registrarHistoricoSensores();
   }
 
+  MARCAR(ETAPA_LCD);
+  atualizarLeds();
   atualizarLCD();
+  MARCAR(ETAPA_LOOP);
+  salvarTempoDesdeCiclo();
 }

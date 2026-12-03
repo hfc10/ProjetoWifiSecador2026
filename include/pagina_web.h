@@ -1,8 +1,9 @@
-// Pagina principal do firmware WiFi (servida em "/"). Mesmo visual do painel Modbus
-// (repositorio Software_modbus, templates/index.html); o JavaScript le /dados e /historico do ESP
-// e converte pro formato que aquele painel usa. O que o firmware WiFi nao guarda (eventos, faixas
-// de aquecimento da tendencia, alarme reconhecido) e montado no navegador, desde que a pagina abriu.
-// Fica em flash (PROGMEM) e e enviada com send_P, sem copiar a pagina inteira pra RAM.
+// Pagina principal do secador (servida em "/" pelos dois firmwares: secador_rede_propria e
+// teste_estagio_unico). Visual nascido do painel Modbus (repositorio Software_modbus), adaptado pra
+// uma coluna de silica so: 4 sensores por altura e 2 metades de resistencias. O JavaScript le /dados
+// e /historico do ESP; o que o firmware nao guarda (eventos, faixas de aquecimento da tendencia,
+// alarme reconhecido) e montado no navegador, desde que a pagina abriu.
+// Fica em flash (PROGMEM) e vai em pedacos de 2 KB (handleRaiz), sem copiar a pagina pra RAM.
 #pragma once
 #include <pgmspace.h>
 
@@ -145,6 +146,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   }
   .legenda-cor span { display: inline-flex; align-items: center; gap: 7px; }
   .legenda-cor i { width: 13px; height: 13px; border-radius: 4px; display: inline-block; }
+  .botao-fluxo { margin-top: 4px; font-size: 12px; padding: 5px 12px; }
+  /* caminho do ar no desenho (linhas e textos): o botao botaoFluxo esconde */
+  #desenhoProcesso.sem-fluxo .fluxo-ar { display: none; }
   /* etiquetas de leitura ao vivo dentro do desenho */
   .etiqueta-svg rect { fill: var(--panel); fill-opacity: .82; stroke: var(--line); stroke-width: 1; }
   .etiqueta-svg text { font-family: var(--font-mono); font-size: 13px; font-weight: 600; fill: var(--ink); }
@@ -153,15 +157,16 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   .etiqueta-svg .etq-corte { fill: var(--danger); }
   .etiqueta-svg .etq-off { font-family: var(--font-body); font-style: italic; font-weight: 400; fill: var(--ink-dim); }
 
-  .estagios-linha { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
-  @media (max-width: 520px) { .estagios-linha { grid-template-columns: 1fr; } }
-  .estagio-card {
+  .ciclo-card {
     border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;
-    background: var(--panel-2);
+    background: var(--panel-2); margin-top: 16px;
   }
-  .estagio-card .cabecalho { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 8px; }
-  .estagio-card .nome { font-size: 14px; font-weight: 600; white-space: nowrap; }
-  .estagio-card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ciclo-card .cabecalho { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 10px; }
+  .ciclo-card .nome { font-size: 14px; font-weight: 600; white-space: nowrap; }
+  .ciclo-card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ciclo-info { font-size: 12.5px; color: var(--ink-dim); margin-top: 10px; }
+  .metades-linha { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  @media (max-width: 520px) { .metades-linha { grid-template-columns: 1fr; } }
   .estado-chip {
     font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px;
     padding: 3px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line);
@@ -171,7 +176,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   .estado-chip.aquecendo { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .barra-saturacao { height: 7px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
   .barra-saturacao > i { display: block; height: 100%; border-radius: 999px; transition: width 1.1s ease, background 1.1s ease; }
-  /* umidade do topo e da base de cada estagio, com o marcador do limite do automatico */
+  /* umidade mais alta e da base, com o marcador do limite do automatico */
   .medida + .medida { margin-top: 10px; }
   .medida-cab { display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 13px; color: var(--ink-dim); }
   .medida-cab b { color: var(--ink); font-family: var(--font-mono); font-weight: 600; }
@@ -184,7 +189,6 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   .medida-nota { font-size: 12px; font-weight: 500; color: var(--ink-dim); margin-top: 4px; min-height: 1em; }
   .medida-nota.alerta { color: var(--accent); }
   .medida-nota.ok { color: var(--accent-2); }
-  .rotulo-resistencia { margin-top: 12px; }
   .toggle-botao.mini {
     width: 100%; justify-content: center; font-size: 12.5px; padding: 6px 10px;
   }
@@ -461,7 +465,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   @keyframes girar { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   @keyframes fluirAr { to { stroke-dashoffset: -32; } }
   @keyframes pulsarBrasa { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
-  #brasaE1.ligada, #brasaE2.ligada { animation: pulsarBrasa 1.4s ease-in-out infinite; }
+  #brasaBaixo.ligada, #brasaCima.ligada { animation: pulsarBrasa 1.4s ease-in-out infinite; }
 
   .toast-lista {
     position: fixed; top: 16px; right: 16px; z-index: 50;
@@ -517,7 +521,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   body.toque .painel-titulo { font-size: 13.5px; }
   body.toque .toggle-botao { font-size: 16px; padding: 14px 20px; min-height: 52px; border-radius: 12px; }
   body.toque .toggle-botao.mini { font-size: 15px; padding: 14px 10px; min-height: 52px; }
-  body.toque .estagio-card .nome { font-size: 16px; }
+  body.toque .ciclo-card .nome { font-size: 16px; }
   body.toque .estado-chip { font-size: 12.5px; padding: 5px 12px; }
   body.toque .medida-cab { font-size: 14px; }
   body.toque .medida-nota { font-size: 13px; }
@@ -619,7 +623,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     <span class="banner-icone">&#9888;&#65039;</span>
     <div class="banner-texto">
       <div class="banner-titulo">Sem resposta do ESP32 (WiFi)</div>
-      <div class="banner-corpo" id="bannerConexaoCorpo">Confira se o ESP32 está ligado e na mesma rede. Depois de 30 min sem WiFi ele desliga resistências e ventoinhas por segurança.</div>
+      <div class="banner-corpo" id="bannerConexaoCorpo">Confira se o ESP32 está ligado e se este aparelho está na mesma rede (ou na rede do secador). Na versão de bancada, depois de 30 min sem WiFi ele desliga resistências e ventoinhas por segurança.</div>
     </div>
   </div>
 
@@ -629,29 +633,46 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       <div class="painel">
         <div class="painel-titulo">Processo</div>
         <div class="processo">
-          <svg viewBox="0 -54 300 474" xmlns="http://www.w3.org/2000/svg">
+          <svg id="desenhoProcesso" viewBox="0 -40 300 585" xmlns="http://www.w3.org/2000/svg">
             <defs>
-              <clipPath id="clipE2"><rect x="75" y="16" width="150" height="179" rx="12"/></clipPath>
-              <clipPath id="clipE1"><rect x="75" y="205" width="150" height="201" rx="12"/></clipPath>
+              <clipPath id="clipColuna"><rect x="75" y="16" width="150" height="390" rx="12"/></clipPath>
             </defs>
 
+            <!-- tubo maior (por fora): o ar da ventoinha sobe pelo vao entre ele e o tubo da silica -->
+            <rect x="40" y="-24" width="220" height="500" rx="18" fill="none" stroke="var(--line)" stroke-width="2"/>
+
             <ellipse cx="150" cy="16" rx="75" ry="14" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
+            <rect x="75" y="16" width="150" height="390" rx="12" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
 
-            <rect x="75" y="16" width="150" height="179" rx="12" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
-            <g clip-path="url(#clipE2)">
-              <rect id="fillE2" x="75" y="195" width="150" height="0" fill="var(--silica-dry)" opacity=".55"/>
+            <!-- nivel da silica: sobe ate a umidade mais alta (50% = metade da coluna), na cor dela -->
+            <g clip-path="url(#clipColuna)">
+              <rect id="fillColuna" x="75" y="406" width="150" height="0" fill="var(--silica-dry)" opacity=".55"/>
             </g>
-            <rect x="75" y="16" width="150" height="179" rx="12" fill="none" stroke="var(--line)" stroke-width="2"/>
+            <rect x="75" y="16" width="150" height="390" rx="12" fill="none" stroke="var(--line)" stroke-width="2"/>
 
-            <line x1="75" y1="195" x2="225" y2="195" stroke="var(--line)" stroke-width="2"/>
+            <!-- onde termina uma metade de resistencias e comeca a outra (nao ha divisoria) -->
+            <line x1="75" y1="211" x2="225" y2="211" stroke="var(--line)" stroke-width="1.5" stroke-dasharray="4 5"/>
+            <text transform="translate(276 113.5) rotate(90)" text-anchor="middle" font-family="IBM Plex Sans" font-size="11" font-weight="600" fill="var(--ink-dim)">metade de cima</text>
+            <text transform="translate(276 308.5) rotate(90)" text-anchor="middle" font-family="IBM Plex Sans" font-size="11" font-weight="600" fill="var(--ink-dim)">metade de baixo</text>
 
-            <line id="fluxoSuperior" x1="150" y1="38" x2="150" y2="158" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" opacity="0"/>
-            <line id="fluxoInferior" x1="150" y1="228" x2="150" y2="378" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" opacity="0"/>
+            <!-- caminho do ar com a ventoinha ligada: entra por baixo, a ventoinha joga pros lados, sobe
+                 pelo vao entre os tubos, entra por cima da silica, desce por ela e o vapor sai por baixo -->
+            <path id="fluxoEntrada" class="fluxo-ar" d="M150 532 L150 474" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="fluxoSobeEsq" class="fluxo-ar" d="M128 448 L57 448 L57 -6 L108 -6 L108 30" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="fluxoSobeDir" class="fluxo-ar" d="M172 448 L243 448 L243 -6 L192 -6 L192 30" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="fluxoEsquerda" class="fluxo-ar" d="M108 40 L108 396" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="fluxoDireita" class="fluxo-ar" d="M192 40 L192 396" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="vaporEsquerda" class="fluxo-ar" d="M95 418 L95 532" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
+            <path id="vaporDireita" class="fluxo-ar" d="M205 418 L205 532" stroke="var(--ink-dim)" stroke-width="2.5" stroke-dasharray="5 8" stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0"/>
 
-            <rect id="brasaE2" x="94" y="163" width="112" height="8" rx="4" fill="var(--line)"/>
+            <!-- resistencias de cada metade -->
+            <rect id="brasaCima" x="94" y="109.5" width="112" height="8" rx="4" fill="var(--line)"/>
+            <rect id="brasaBaixo" x="94" y="304.5" width="112" height="8" rx="4" fill="var(--line)"/>
 
-            <!-- ventoinha no topo do Estagio 2, soprando pra baixo (o grupo de dentro gira em torno do proprio centro) -->
-            <g transform="translate(0 -223)">
+            <ellipse cx="150" cy="406" rx="75" ry="14" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
+
+            <!-- ventoinha embaixo, soprando pra cima (o grupo de dentro gira em torno do proprio centro) -->
+            <g transform="translate(0 253)">
             <g id="grupoVentoinha" style="transform-origin: 150px 195px;">
               <circle cx="150" cy="195" r="22" fill="var(--panel)" stroke="var(--ink-dim)" stroke-width="2"/>
               <path d="M150 177 A18 18 0 0 1 168 195 L150 195 Z" fill="var(--ink-dim)"/>
@@ -660,83 +681,62 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
             </g>
             </g>
 
-            <rect x="75" y="205" width="150" height="201" rx="12" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
-            <g clip-path="url(#clipE1)">
-              <rect id="fillE1" x="75" y="406" width="150" height="0" fill="var(--silica-dry)" opacity=".55"/>
-            </g>
-            <rect x="75" y="205" width="150" height="201" rx="12" fill="none" stroke="var(--line)" stroke-width="2"/>
-            <rect id="brasaE1" x="94" y="382" width="112" height="8" rx="4" fill="var(--line)"/>
-
-            <ellipse cx="150" cy="406" rx="75" ry="14" fill="var(--panel-2)" stroke="var(--line)" stroke-width="2"/>
+            <text class="fluxo-ar" x="150" y="544" text-anchor="middle" font-family="IBM Plex Sans" font-size="11" font-weight="600" fill="var(--ink-dim)">entrada de ar</text>
+            <text class="fluxo-ar" x="95" y="544" text-anchor="middle" font-family="IBM Plex Sans" font-size="11" font-weight="600" fill="var(--ink-dim)">vapor</text>
+            <text class="fluxo-ar" x="205" y="544" text-anchor="middle" font-family="IBM Plex Sans" font-size="11" font-weight="600" fill="var(--ink-dim)">vapor</text>
 
             <g class="etiqueta-svg">
-              <rect x="79" y="26" width="142" height="22" rx="6"/>
-              <text x="150" y="41" text-anchor="middle"><tspan class="etq-nome">TOPO</tspan><tspan id="svgE2TopoT" dx="6">--</tspan><tspan id="svgE2TopoU" dx="5"></tspan></text>
+              <rect x="71" y="54" width="158" height="22" rx="6"/>
+              <text x="150" y="69" text-anchor="middle"><tspan class="etq-nome">TOPO</tspan><tspan id="svgS3T" dx="6">--</tspan><tspan id="svgS3U" dx="5"></tspan></text>
             </g>
             <g class="etiqueta-svg">
-              <rect x="79" y="136" width="142" height="22" rx="6"/>
-              <text x="150" y="151" text-anchor="middle"><tspan class="etq-nome">BASE</tspan><tspan id="svgE2BaseT" dx="6">--</tspan><tspan id="svgE2BaseU" dx="5"></tspan></text>
+              <rect x="71" y="151" width="158" height="22" rx="6"/>
+              <text x="150" y="166" text-anchor="middle"><tspan class="etq-nome">MEIO SUP.</tspan><tspan id="svgS2T" dx="6">--</tspan><tspan id="svgS2U" dx="5"></tspan></text>
             </g>
             <g class="etiqueta-svg">
-              <rect x="79" y="226" width="142" height="22" rx="6"/>
-              <text x="150" y="241" text-anchor="middle"><tspan class="etq-nome">TOPO</tspan><tspan id="svgE1TopoT" dx="6">--</tspan><tspan id="svgE1TopoU" dx="5"></tspan></text>
+              <rect x="71" y="249" width="158" height="22" rx="6"/>
+              <text x="150" y="264" text-anchor="middle"><tspan class="etq-nome">MEIO INF.</tspan><tspan id="svgS1T" dx="6">--</tspan><tspan id="svgS1U" dx="5"></tspan></text>
             </g>
             <g class="etiqueta-svg">
-              <rect x="79" y="354" width="142" height="22" rx="6"/>
-              <text x="150" y="369" text-anchor="middle"><tspan class="etq-nome">BASE</tspan><tspan id="svgE1BaseT" dx="6">--</tspan><tspan id="svgE1BaseU" dx="5"></tspan></text>
+              <rect x="71" y="346" width="158" height="22" rx="6"/>
+              <text x="150" y="361" text-anchor="middle"><tspan class="etq-nome">BASE</tspan><tspan id="svgS0T" dx="6">--</tspan><tspan id="svgS0U" dx="5"></tspan></text>
             </g>
-
-            <text x="150" y="102" text-anchor="middle" font-family="IBM Plex Sans" font-size="15" font-weight="700" fill="var(--ink)">Estágio 2</text>
-            <text x="150" y="301" text-anchor="middle" font-family="IBM Plex Sans" font-size="15" font-weight="700" fill="var(--ink)">Estágio 1</text>
           </svg>
           <div class="legenda-cor">
             <span><i style="background:var(--silica-dry)"></i>Sílica seca</span>
             <span><i style="background:var(--silica-wet)"></i>Sílica saturada</span>
           </div>
+          <button class="ferramenta-botao botao-fluxo" id="botaoFluxo" type="button" aria-pressed="true">Ocultar caminho do ar</button>
         </div>
 
-        <div class="estagios-linha">
-          <div class="estagio-card">
-            <div class="cabecalho"><span class="nome">Estágio 1</span><span class="chips"><span class="estado-chip" id="chipE1">--</span><span class="ciclo-pendente-chip" id="pendenteE1" hidden>ciclo pendente</span></span></div>
-            <div class="medida">
-              <div class="medida-cab"><span>Umidade topo</span><b id="valorSatTopoE1" class="num">--%</b></div>
-              <div class="trilho-limite">
-                <div class="barra-saturacao"><i id="barraTopoE1" style="width:0%;background:var(--silica-dry)"></i></div>
-                <span class="marca-limite" id="marcaTopoE1" hidden></span>
-              </div>
-              <div class="medida-nota" id="notaTopoE1"></div>
+        <div class="ciclo-card">
+          <div class="cabecalho"><span class="nome">Regeneração</span><span class="chips"><span class="estado-chip" id="chipCiclo">--</span><span class="ciclo-pendente-chip" id="chipPendente" hidden>ciclo pendente</span></span></div>
+          <div class="medida">
+            <div class="medida-cab"><span id="rotuloMaior">Umidade mais alta</span><b id="valorSatMaior" class="num">--%</b></div>
+            <div class="trilho-limite">
+              <div class="barra-saturacao"><i id="barraMaior" style="width:0%;background:var(--silica-dry)"></i></div>
+              <span class="marca-limite" id="marcaMaior" hidden></span>
             </div>
-            <div class="medida">
-              <div class="medida-cab"><span>Umidade base</span><b id="valorSatBaseE1" class="num">--%</b></div>
-              <div class="trilho-limite">
-                <div class="barra-saturacao"><i id="barraBaseE1" style="width:0%;background:var(--silica-dry)"></i></div>
-                <span class="marca-limite" id="marcaBaseE1" hidden></span>
-              </div>
-              <div class="medida-nota" id="notaBaseE1"></div>
-            </div>
-            <div class="medida-cab rotulo-resistencia"><span>Resistência</span></div>
-            <button class="toggle-botao mini" id="botaoResistE1" type="button"><span class="ponto"></span><span class="rotulo-botao">--</span></button>
+            <div class="medida-nota" id="notaMaior"></div>
           </div>
-          <div class="estagio-card">
-            <div class="cabecalho"><span class="nome">Estágio 2</span><span class="chips"><span class="estado-chip" id="chipE2">--</span><span class="ciclo-pendente-chip" id="pendenteE2" hidden>ciclo pendente</span></span></div>
-            <div class="medida">
-              <div class="medida-cab"><span>Umidade topo</span><b id="valorSatTopoE2" class="num">--%</b></div>
-              <div class="trilho-limite">
-                <div class="barra-saturacao"><i id="barraTopoE2" style="width:0%;background:var(--silica-dry)"></i></div>
-                <span class="marca-limite" id="marcaTopoE2" hidden></span>
-              </div>
-              <div class="medida-nota" id="notaTopoE2"></div>
+          <div class="medida">
+            <div class="medida-cab"><span>Umidade da base</span><b id="valorSatBase" class="num">--%</b></div>
+            <div class="trilho-limite">
+              <div class="barra-saturacao"><i id="barraBase" style="width:0%;background:var(--silica-dry)"></i></div>
+              <span class="marca-limite" id="marcaBase" hidden></span>
             </div>
-            <div class="medida">
-              <div class="medida-cab"><span>Umidade base</span><b id="valorSatBaseE2" class="num">--%</b></div>
-              <div class="trilho-limite">
-                <div class="barra-saturacao"><i id="barraBaseE2" style="width:0%;background:var(--silica-dry)"></i></div>
-                <span class="marca-limite" id="marcaBaseE2" hidden></span>
-              </div>
-              <div class="medida-nota" id="notaBaseE2"></div>
+            <div class="medida-nota" id="notaBase"></div>
+          </div>
+          <div class="ciclo-info" id="cicloInfo">--</div>
+          <div class="metades-linha">
+            <div class="metade-bloco">
+              <div class="medida-cab"><span>Metade de baixo</span><b id="potenciaBaixo" class="num">--</b></div>
+              <button class="toggle-botao mini" id="botaoResistBaixo" type="button"><span class="ponto"></span><span class="rotulo-botao">--</span></button>
             </div>
-            <div class="medida-cab rotulo-resistencia"><span>Resistência</span></div>
-            <button class="toggle-botao mini" id="botaoResistE2" type="button"><span class="ponto"></span><span class="rotulo-botao">--</span></button>
+            <div class="metade-bloco">
+              <div class="medida-cab"><span>Metade de cima</span><b id="potenciaCima" class="num">--</b></div>
+              <button class="toggle-botao mini" id="botaoResistCima" type="button"><span class="ponto"></span><span class="rotulo-botao">--</span></button>
+            </div>
           </div>
         </div>
       </div>
@@ -806,7 +806,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         </div>
         <div class="legenda-tendencia" id="legendaTendencia"></div>
         <div class="grafico-tendencia">
-          <canvas id="canvasTendencia" aria-label="Gráfico de tendência do topo e da base dos dois estágios"></canvas>
+          <canvas id="canvasTendencia" aria-label="Gráfico de tendência dos 4 sensores da sílica"></canvas>
           <div class="tooltip-grafico" id="tooltipTendencia" hidden></div>
         </div>
       </div>
@@ -866,10 +866,10 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     </div>
     <div class="ajustes-secao">
       <h3>Temperatura de regeneração</h3>
-      <p class="ajustes-texto">O ESP dosa a resistência para segurar o topo do estágio nessa temperatura. Pode mudar em qualquer modo, inclusive no meio de um ciclo. O corte de emergência é fixo no firmware (<span id="textoEmergencia">105</span> °C).</p>
+      <p class="ajustes-texto">O ESP dosa cada metade de resistências para segurar o sensor dela nessa temperatura (meio inferior na metade de baixo, topo na metade de cima). Pode mudar em qualquer modo, inclusive no meio de um ciclo. O corte de emergência é fixo no firmware (<span id="textoEmergencia">105</span> °C).</p>
       <div class="limites-form">
         <div class="limite-campo">
-          <label for="campoTempAlvo">Temperatura alvo do topo (°C)</label>
+          <label for="campoTempAlvo">Temperatura alvo (°C)</label>
           <input type="number" id="campoTempAlvo" min="30" max="100" step="0.5">
         </div>
       </div>
@@ -883,11 +883,11 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       <p class="ajustes-texto">Gravados no ESP32. No firmware WiFi só dá pra mudar no modo manual; o ESP recusa valores inválidos e mantém os anteriores.</p>
       <div class="limites-form">
         <div class="limite-campo">
-          <label for="campoLimiteLigar">Umidade topo - ligar (%)</label>
+          <label for="campoLimiteLigar">Ligar: qualquer sensor acima de (%)</label>
           <input type="number" id="campoLimiteLigar" min="0" max="100" step="0.1">
         </div>
         <div class="limite-campo">
-          <label for="campoLimiteDesligar">Umidade base - desligar (%)</label>
+          <label for="campoLimiteDesligar">Desligar: base abaixo de (%)</label>
           <input type="number" id="campoLimiteDesligar" min="0" max="100" step="0.1">
         </div>
         <div class="limite-campo">
@@ -952,7 +952,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     var a = posicaoTemp(TEMP_RELIGAR).toFixed(1), b = posicaoTemp(TEMP_DESLIGAR).toFixed(1);
     var faixas = 'background:linear-gradient(90deg,var(--accent-2) 0%,var(--accent-2) ' + a + '%,var(--accent) ' + a +
       '%,var(--accent) ' + b + '%,var(--danger) ' + b + '%,var(--danger) 100%)';
-    return '<div class="termo" title="Alvo do controle: ' + TEMP_RELIGAR + '&deg;C (o ESP dosa a resistência pra segurar o topo aí); acima de ' +
+    return '<div class="termo" title="Alvo do controle: ' + TEMP_RELIGAR + '&deg;C (o ESP dosa a metade de resistências pra segurar este sensor aí); acima de ' +
       TEMP_DESLIGAR + '&deg;C corte de emergência"><div class="termo-trilho" style="' + faixas + '">' + ponteiro + '</div>' +
       '<div class="termo-marcas">' +
       // alvo a esquerda da marca e corte a direita: com os dois perto nao se encostam
@@ -982,21 +982,52 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   }
 
   // ---------- adaptador WiFi ----------
-  // O ESP responde /dados e /historico (formato do firmware WiFi); daqui pra baixo o painel e o
-  // mesmo do Modbus, entao estas funcoes convertem um formato no outro. O firmware WiFi nao guarda
-  // eventos, faixas de aquecimento nem alarme reconhecido: isso e montado aqui no navegador, a
-  // partir do que a pagina viu desde que abriu.
+  // O ESP responde /dados e /historico; estas funcoes convertem pro formato que o resto da pagina
+  // usa. O firmware nao guarda eventos, faixas de aquecimento nem alarme reconhecido: isso e montado
+  // aqui no navegador, a partir do que a pagina viu desde que abriu.
   var historicoWifi = null;          // { dados: resposta de /historico, recebidoEm: segundos }
   var eventosLocais = [];            // o mais novo primeiro
-  var faixasAquecimento = [[], []];  // [inicio, fim] (segundos) em que cada estagio aqueceu
+  var faixasAquecimento = [[], []];  // [inicio, fim] (segundos) em que cada metade aqueceu
   var faixaAberta = [false, false];
   var reconhecidosLocais = {};       // alarme -> reconhecido (vale enquanto o alarme estiver ativo)
   var anteriorEventos = null;
 
   function agoraSeg() { return Date.now() / 1000; }
 
+  // Caminho do ar no desenho (linhas e textos): mostrar/ocultar, lembrado neste navegador
+  var mostrarFluxo = true;
+  try { mostrarFluxo = localStorage.getItem('painelMostrarFluxo') !== '0'; } catch (e) {}
+  function aplicarMostrarFluxo() {
+    document.getElementById('desenhoProcesso').classList.toggle('sem-fluxo', !mostrarFluxo);
+    var botao = document.getElementById('botaoFluxo');
+    botao.textContent = mostrarFluxo ? 'Ocultar caminho do ar' : 'Mostrar caminho do ar';
+    botao.setAttribute('aria-pressed', mostrarFluxo ? 'true' : 'false');
+  }
+  document.getElementById('botaoFluxo').addEventListener('click', function () {
+    mostrarFluxo = !mostrarFluxo;
+    try { localStorage.setItem('painelMostrarFluxo', mostrarFluxo ? '1' : '0'); } catch (e) {}
+    aplicarMostrarFluxo();
+  });
+  aplicarMostrarFluxo();
+
+  // Ordem fixa dos sensores em /dados e /historico: os 4 SHT40 da silica de baixo pra cima, depois
+  // BMP180 (ambiente) e LM35 (placa). Cada metade de resistencias e dosada pelo sensor mais alto dela.
+  var S_BASE = 0, SENSORES_SILICA = 4;
+  var SENSOR_CONTROLE = [1, 3];  // metade de baixo: meio inferior; metade de cima: topo
+  var NOMES_CURTOS = ['base', 'meio inferior', 'meio superior', 'topo'];
+
+  // O sensor da silica com a umidade mais alta (o que decide quando o ciclo liga): { idx, valor }
+  function maisUmido(sensores) {
+    var maior = null;
+    for (var k = 0; k < SENSORES_SILICA; k++) {
+      var s = sensores[k];
+      if (s && s.ok && (!maior || s.valor2 > maior.valor)) maior = { idx: k, valor: s.valor2 };
+    }
+    return maior;
+  }
+
   function nomeExibicao(nome) {
-    return nome.replace('Estagio', 'Estágio').replace('Eletronica', 'Eletrônica');
+    return nome.replace('Eletronica', 'Eletrônica');
   }
 
   // BMP180: a pressao fica em Pa, com todos os digitos (pra acompanhar variacoes pequenas)
@@ -1048,10 +1079,11 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     if (eventosLocais.length > 50) eventosLocais.pop();
   }
 
-  function descreverEstagio(d, i) {
-    var topo = d.sensores[2 * i], base = d.sensores[2 * i + 1];
-    if (!topo || !base) return '';
-    return ' (topo ' + topo.valor1.toFixed(1) + ' °C, base ' + base.valor2.toFixed(0) + '%)';
+  function descreverLeito(d) {
+    var base = d.sensores[S_BASE], maior = maisUmido(d.sensores), partes = [];
+    if (base && base.ok) partes.push('base ' + base.valor2.toFixed(0) + '%');
+    if (maior) partes.push('mais úmido: ' + NOMES_CURTOS[maior.idx] + ' ' + maior.valor.toFixed(0) + '%');
+    return partes.length ? ' (' + partes.join(', ') + ')' : '';
   }
 
   // Motivo do ultimo reinicio do ESP (/dados "reinicio")
@@ -1063,37 +1095,40 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
 
   function horasMaximoCiclo(d) {
     var seg = d.referencias && d.referencias.tempoMaximoCicloSeg;
-    return seg ? Math.round(seg / 3600) : 6;
+    return seg ? Math.round(seg / 3600) : 4;
   }
 
-  function textoCicloEsgotado(d, i) {
-    return 'Estágio ' + (i + 1) + ': ciclo encerrado pelo tempo máximo (' + horasMaximoCiclo(d) +
-      ' h) sem a base secar' + descreverEstagio(d, i);
+  function textoCicloEsgotado(d) {
+    return 'Ciclo encerrado pelo tempo máximo (' + horasMaximoCiclo(d) + ' h) sem a base secar' + descreverLeito(d);
   }
 
-  // Compara com a leitura anterior e registra o que mudou (mesmos eventos do painel Modbus).
+  // Compara com a leitura anterior e registra o que mudou.
   function detectarEventos(d) {
     var a = anteriorEventos;
     anteriorEventos = {
-      conectado: true, ventoinha: d.ventoinha, ventoinha2: d.ventoinha2, r: [d.resistenciaE1, d.resistenciaE2],
+      conectado: true, ventoinha: d.ventoinha, ventoinha2: d.ventoinha2,
+      metades: d.metades.map(function (m) { return m.ligada; }),
+      emergencia: d.metades.some(function (m) { return m.emergencia; }),
+      aquecendo: d.ciclo.aquecendo, pendente: d.ciclo.pendente, esgotado: d.ciclo.esgotado,
+      ventilando: d.ciclo.posVentilacaoSeg > 0,
       modo: d.modoManual, limites: d.limites, falha: d.alarmeFalha, sat: d.alarmeSaturacao,
       ciclos: d.ciclosSilica, uptime: d.uptime, ok: d.sensores.map(function (s) { return s.ok; }),
-      emergencia: d.emergencia.slice(), esgotado: d.cicloEsgotado.slice(),
     };
+    var agora = anteriorEventos;
     if (!a) {
       registrarEvento('info', 'Página aberta: eventos registrados a partir de agora');
-      d.cicloEsgotado.forEach(function (esg, i) { if (esg) registrarEvento('aviso', textoCicloEsgotado(d, i)); });
+      if (d.ciclo.esgotado) registrarEvento('aviso', textoCicloEsgotado(d));
       return;
     }
     if (!a.conectado) registrarEvento('info', 'Conexão com o ESP32 restabelecida');
     if (d.uptime < a.uptime) {
       registrarEvento('aviso', 'O ESP32 reiniciou (motivo: ' + textoReinicio(d.reinicio) + '; tudo volta desligado, em automático)');
     }
-    d.cicloEsgotado.forEach(function (esg, i) {
-      if (!esg || a.esgotado[i]) return;
-      registrarEvento('alarme', textoCicloEsgotado(d, i));
-      mostrarToast('Tempo máximo de ciclo', textoCicloEsgotado(d, i));
-    });
+    if (agora.pendente && !a.pendente && !d.modoManual) registrarEvento('info', 'Ciclo de regeneração iniciado' + descreverLeito(d));
+    if (agora.esgotado && !a.esgotado) {
+      registrarEvento('alarme', textoCicloEsgotado(d));
+      mostrarToast('Tempo máximo de ciclo', textoCicloEsgotado(d));
+    }
     if (d.modoManual !== a.modo) registrarEvento('info', d.modoManual ? 'Modo MANUAL ativado' : 'Modo AUTOMÁTICO ativado');
     if (a.limites && d.limites && ['ligar', 'desligar', 'temp'].some(function (k) { return Math.abs(d.limites[k] - a.limites[k]) > 0.05; })) {
       registrarEvento('info', 'Limites atualizados: ligar ' + d.limites.ligar.toFixed(1) + '%, desligar ' +
@@ -1102,22 +1137,25 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     if (a.limites && d.limites && d.limites.alvo != null && Math.abs(d.limites.alvo - a.limites.alvo) > 0.05) {
       registrarEvento('info', 'Temperatura alvo alterada para ' + d.limites.alvo.toFixed(1) + ' °C');
     }
-    d.emergencia.forEach(function (ativa, i) {
-      if (ativa === a.emergencia[i]) return;
-      if (ativa) {
-        registrarEvento('alarme', 'Estágio ' + (i + 1) + ': corte de emergência (topo acima de ' + TEMP_DESLIGAR + ' °C)');
-        mostrarToast('Corte de emergência', 'Estágio ' + (i + 1) + ': o topo passou de ' + TEMP_DESLIGAR + ' °C e a resistência foi desligada.');
+    if (agora.emergencia !== a.emergencia) {
+      if (agora.emergencia) {
+        registrarEvento('alarme', 'Corte de emergência: um sensor passou de ' + TEMP_DESLIGAR + ' °C e as resistências foram desligadas');
+        mostrarToast('Corte de emergência', 'Um sensor passou de ' + TEMP_DESLIGAR + ' °C: resistências desligadas até a temperatura cair abaixo do alvo.');
       } else {
-        registrarEvento('info', 'Estágio ' + (i + 1) + ': temperatura normalizada, controle retomado');
+        registrarEvento('info', 'Temperatura normalizada, controle de potência retomado');
       }
-    });
+    }
     if (d.ventoinha !== a.ventoinha) registrarEvento('info', d.ventoinha ? 'Ventoinha 1 ligada' : 'Ventoinha 1 desligada');
     if (d.ventoinha2 !== a.ventoinha2) registrarEvento('info', d.ventoinha2 ? 'Ventoinha 2 ligada' : 'Ventoinha 2 desligada');
-    [d.resistenciaE1, d.resistenciaE2].forEach(function (ligada, i) {
-      if (ligada !== a.r[i]) {
-        registrarEvento('info', 'Estágio ' + (i + 1) + ': resistência ' + (ligada ? 'ligada' : 'desligada') + descreverEstagio(d, i));
-      }
-    });
+    // no manual cada metade tem o seu botao; no automatico as duas andam juntas (um evento so)
+    if (d.modoManual) {
+      d.metades.forEach(function (m, i) {
+        if (m.ligada !== a.metades[i]) registrarEvento('info', m.nome + ': resistências ' + (m.ligada ? 'ligadas' : 'desligadas') + descreverLeito(d));
+      });
+    } else if (agora.aquecendo !== a.aquecendo) {
+      registrarEvento('info', 'Resistências ' + (agora.aquecendo ? 'ligadas' : 'desligadas') + descreverLeito(d));
+    }
+    if (agora.ventilando && !a.ventilando) registrarEvento('info', 'Ventilando depois do ciclo, para tirar o vapor que sobrou');
     if (d.alarmeFalha !== a.falha) {
       registrarEvento(d.alarmeFalha ? 'alarme' : 'info', d.alarmeFalha ? 'ALARME: falha de funcionamento' : 'Alarme de falha de funcionamento normalizado');
     }
@@ -1125,7 +1163,8 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       registrarEvento(d.alarmeSaturacao ? 'alarme' : 'info', d.alarmeSaturacao ? 'ALARME: sílica-gel saturada / fim de vida' : 'Alarme de saturação da sílica normalizado');
     }
     if (d.ciclosSilica != null && a.ciclos != null && d.ciclosSilica > a.ciclos) {
-      registrarEvento('info', 'Ciclo de regeneração concluído (total: ' + d.ciclosSilica + ')');
+      registrarEvento('info', 'Ciclo de regeneração concluído (total: ' + d.ciclosSilica +
+        (d.ciclo.ultimoDuracaoSeg ? ', durou ' + formatarDuracao(d.ciclo.ultimoDuracaoSeg) : '') + ')');
     }
     d.sensores.forEach(function (s, i) {
       if (a.ok[i] === undefined || s.ok === a.ok[i]) return;
@@ -1140,42 +1179,44 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     }
   }
 
-  // Faixas de aquecimento da tendencia. Quando a pagina ve um estagio aquecendo pela primeira vez,
-  // a faixa comeca no "desdeSeg" que o ESP informa (ligou antes da pagina abrir).
+  // Faixas de aquecimento da tendencia, uma linha por metade. Quando a pagina ve uma metade aquecendo
+  // pela primeira vez, a faixa comeca no "desdeSeg" do ciclo que o ESP informa (ligou antes da pagina abrir).
   function acompanharAquecimento(d) {
     var agora = d.ultimaAtualizacao;
-    [d.resistenciaE1, d.resistenciaE2].forEach(function (ligada, i) {
+    d.metades.forEach(function (m, i) {
       var faixas = faixasAquecimento[i];
-      if (!ligada) { faixaAberta[i] = false; return; }
+      if (!m.ligada) { faixaAberta[i] = false; return; }
       if (faixaAberta[i]) { faixas[faixas.length - 1][1] = agora; return; }
-      faixas.push([agora - (d.desdeSeg[i] || 0), agora]);
+      faixas.push([agora - (d.ciclo.desdeSeg || 0), agora]);
       faixaAberta[i] = true;
     });
   }
 
   // /dados do firmware WiFi -> formato do painel
   function converterDados(w) {
-    var sensores = (w.extras || []).map(converterSensor);
-    var estagios = w.estagios || [], ventoinhas = w.ventoinhas || [];
+    var sensores = (w.sensores || []).map(converterSensor);
+    var ventoinhas = w.ventoinhas || [], c = w.ciclo || {};
     var ciclos = w.ciclos != null ? w.ciclos : null;
     var d = {
       conectado: true, simulacao: false, sensores: sensores,
       ventoinha: !!(ventoinhas[0] && ventoinhas[0].ligada), ventoinha2: !!(ventoinhas[1] && ventoinhas[1].ligada),
-      resistenciaE1: !!(estagios[0] && estagios[0].aquecendo), resistenciaE2: !!(estagios[1] && estagios[1].aquecendo),
       modoManual: !!w.modoManual, limites: w.limites,
-      cicloIncompleto: w.cicloIncompleto || [false, false],
-      desdeSeg: [estagios[0] ? estagios[0].desdeSeg : null, estagios[1] ? estagios[1].desdeSeg : null],
-      potencia: estagios.map(function (e) { return e.potencia != null ? e.potencia : null; }),
-      emergencia: estagios.map(function (e) { return !!e.emergencia; }),
-      // tempo do ciclo em andamento (sobrevive a reboot) e ciclo encerrado pelo tempo maximo
-      tempoCiclo: estagios.map(function (e) { return e.tempoCicloSeg != null ? e.tempoCicloSeg : null; }),
-      cicloEsgotado: estagios.map(function (e) { return !!e.esgotado; }),
-      // mesmo criterio do firmware Modbus: falha geral = nenhum sensor I2C respondendo (o LM35 e
-      // analogico e sempre "le" alguma coisa, entao fica fora)
+      // um ciclo so, das 2 metades juntas (ver handleDados no firmware)
+      ciclo: {
+        aquecendo: !!c.aquecendo, desdeSeg: c.desdeSeg != null ? c.desdeSeg : null, pendente: !!c.pendente,
+        tempoSeg: c.tempoSeg || 0, esgotado: !!c.esgotado, posVentilacaoSeg: c.posVentilacaoSeg || 0,
+        ultimoDuracaoSeg: c.ultimoDuracaoSeg || 0, ultimoHaMin: c.ultimoHaMin != null ? c.ultimoHaMin : -1,
+      },
+      metades: (w.metades || []).map(function (m) {
+        return { nome: m.nome, ligada: !!m.ligada, potencia: m.potencia != null ? m.potencia : null, emergencia: !!m.emergencia };
+      }),
+      // falha geral = nenhum sensor I2C respondendo (o LM35 e analogico e sempre "le" alguma coisa,
+      // entao fica fora)
       alarmeFalha: !sensores.slice(0, 5).some(function (s) { return s.ok; }),
       alarmeSaturacao: ciclos != null && ciclos >= ((w.referencias && w.referencias.ciclosMaximos) || CICLOS_MAXIMOS),
       ciclosSilica: ciclos, ultimaAtualizacao: agoraSeg(),
-      ip: w.ip, rssi: w.rssi, uptime: w.uptime, compilado: w.compilado, reinicio: w.reinicio,
+      ip: w.ip, rssi: w.rssi, rede: w.rede, clientes: w.clientes,  // rede/clientes: so na rede propria
+      uptime: w.uptime, compilado: w.compilado, reinicio: w.reinicio, etapaReinicio: w.etapaReinicio,
       referencias: w.referencias,  // emergencia (tempCorte), alvo (tempReliga) e ciclos maximos
     };
     // mini-grafico de cada cartao: ultima 1 h do historico (LM35 so tem temperatura)
@@ -1242,8 +1283,8 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
 
   function formatarLimite(v) { return String(Math.round(v * 10) / 10); }
 
-  // Barra de umidade de um ponto do estagio (sufixo 'TopoE1', 'BaseE2'...) com o marcador do
-  // limite do automatico que vale pra ele. Devolve a umidade em % (ou null sem leitura).
+  // Barra de umidade do cartao (sufixo 'Maior' ou 'Base') com o marcador do limite do automatico
+  // que vale pra ela. Devolve a umidade em % (ou null sem leitura).
   function aplicarMedida(sufixo, sensor, limite, textoLimite, classeNota) {
     var barra = document.getElementById('barra' + sufixo);
     var marca = document.getElementById('marca' + sufixo);
@@ -1263,9 +1304,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     return ok ? pct : null;
   }
 
-  // Leitura ao vivo dentro do desenho do processo; a temperatura do topo usa as mesmas faixas do
-  // termometro dos cartoes (laranja a partir do alvo, vermelho a partir do corte de emergencia).
-  function aplicarEtiquetaSvg(id, sensor, ehTopo) {
+  // Leitura ao vivo dentro do desenho do processo; a temperatura dos sensores de controle usa as
+  // mesmas faixas do termometro dos cartoes (laranja a partir do alvo, vermelho a partir do corte).
+  function aplicarEtiquetaSvg(id, sensor, ehControle) {
     var temp = document.getElementById(id + 'T');
     var umid = document.getElementById(id + 'U');
     if (!sensor || !sensor.ok) {
@@ -1275,53 +1316,81 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       return;
     }
     var classe = '';
-    if (ehTopo && sensor.valor1 >= TEMP_DESLIGAR) classe = 'etq-corte';
-    else if (ehTopo && sensor.valor1 >= TEMP_RELIGAR) classe = 'etq-quente';
+    if (ehControle && sensor.valor1 >= TEMP_DESLIGAR) classe = 'etq-corte';
+    else if (ehControle && sensor.valor1 >= TEMP_RELIGAR) classe = 'etq-quente';
     temp.textContent = sensor.valor1.toFixed(1) + '°C';
     temp.setAttribute('class', classe);
     umid.textContent = '· ' + sensor.valor2.toFixed(0) + '%';
   }
 
-  function aplicarEstagio(prefixo, sensorTopo, sensorBase, retFillId, alturaMax, baseY, aquecendo, desdeSeg, potenciaPct, emergenciaAtiva) {
-    var lim = limitesAtuais;
-    aplicarMedida('Topo' + prefixo, sensorTopo, lim && lim.ligar, 'liga acima de',
+  // Cartao "Regeneracao" e desenho da coluna: umidade mais alta (contra o limite de ligar), base
+  // (contra o limite de desligar), estado do ciclo, cada metade e o nivel da silica (altura e cor
+  // pela umidade mais alta).
+  function aplicarLeito(d) {
+    var sensores = d.sensores || [], lim = limitesAtuais;
+    var ciclo = d.ciclo || {}, metades = d.metades || [];
+
+    var maior = maisUmido(sensores);
+    document.getElementById('rotuloMaior').textContent = 'Umidade mais alta' + (maior ? ' (' + NOMES_CURTOS[maior.idx] + ')' : '');
+    aplicarMedida('Maior', maior ? sensores[maior.idx] : null, lim && lim.ligar, 'liga acima de',
       function (pct, limite) { return pct > limite ? 'alerta' : ''; });
-    var satPct = aplicarMedida('Base' + prefixo, sensorBase, lim && lim.desligar, 'desliga abaixo de',
+    aplicarMedida('Base', sensores[S_BASE], lim && lim.desligar, 'desliga abaixo de',
       function (pct, limite) { return pct < limite ? 'ok' : ''; });
-    aplicarEtiquetaSvg('svg' + prefixo + 'Topo', sensorTopo, true);
-    aplicarEtiquetaSvg('svg' + prefixo + 'Base', sensorBase, false);
 
-    var chip = document.getElementById('chip' + prefixo);
-    var fillEl = document.getElementById(retFillId);
-
-    if (satPct == null) {
-      chip.textContent = 'sem leitura';
-      chip.className = 'estado-chip erro';
-      fillEl.setAttribute('height', 0);
-      fillEl.setAttribute('y', baseY);
-      return;
+    for (var k = 0; k < SENSORES_SILICA; k++) {
+      aplicarEtiquetaSvg('svgS' + k, sensores[k], SENSOR_CONTROLE.indexOf(k) !== -1);
     }
+    // nivel da coluna (390 de altura, fundo em 406): a umidade mais alta, na cor dela
+    var fill = document.getElementById('fillColuna');
+    var nivel = maior ? Math.max(0, Math.min(100, maior.valor)) : 0;
+    var alturaFill = nivel / 100 * 390;
+    fill.setAttribute('y', 406 - alturaFill);
+    fill.setAttribute('height', alturaFill);
+    fill.setAttribute('fill', corSaturacao(nivel));
 
-    var tempo = desdeSeg != null ? formatarDuracao(desdeSeg) : '';
-    if (aquecendo && emergenciaAtiva) {
+    var chip = document.getElementById('chipCiclo');
+    var tempo = ciclo.desdeSeg != null ? formatarDuracao(ciclo.desdeSeg) : '';
+    var emergenciaAtiva = metades.some(function (m) { return m.emergencia; });
+    if (ciclo.aquecendo && emergenciaAtiva) {
       chip.textContent = 'corte de emergência';
-      chip.title = 'O topo passou de ' + TEMP_DESLIGAR + ' °C: resistência desligada até cair abaixo do alvo';
+      chip.title = 'Um sensor passou de ' + TEMP_DESLIGAR + ' °C: resistências desligadas até cair abaixo do alvo';
       chip.className = 'estado-chip erro';
-    } else if (aquecendo) {
-      // potencia = parte do tempo em que a resistencia fica ligada (controle de potencia)
-      chip.textContent = 'aquecendo ' + (potenciaPct != null ? potenciaPct + '%' : '') + (tempo ? ' · ' + tempo : '');
-      chip.title = 'Potência da resistência agora (parte do tempo ligada) e tempo desde o início do ciclo';
+    } else if (ciclo.aquecendo) {
+      chip.textContent = 'aquecendo' + (tempo ? ' · ' + tempo : '');
+      chip.title = 'Tempo desde que as resistências ligaram';
       chip.className = 'estado-chip aquecendo';
+    } else if (ciclo.posVentilacaoSeg > 0) {
+      chip.textContent = 'ventilando · ' + formatarDuracao(ciclo.posVentilacaoSeg);
+      chip.title = 'Ventoinha ligada depois do ciclo, para tirar o vapor que sobrou (tempo que falta)';
+      chip.className = 'estado-chip';
     } else {
-      chip.textContent = 'ocioso' + (tempo ? ' há ' + tempo : '');
-      chip.title = 'Tempo desde que a resistência desligou';
+      chip.textContent = 'em espera' + (tempo ? ' há ' + tempo : '');
+      chip.title = 'Tempo desde que as resistências desligaram';
       chip.className = 'estado-chip';
     }
+    // ciclo marcado na memoria do ESP mas sem aquecer: so nos primeiros segundos depois de um reinicio
+    document.getElementById('chipPendente').hidden = !(ciclo.pendente && !ciclo.aquecendo);
 
-    var alturaFill = (satPct / 100) * alturaMax;
-    fillEl.setAttribute('y', baseY - alturaFill);
-    fillEl.setAttribute('height', alturaFill);
-    fillEl.setAttribute('fill', corSaturacao(satPct));
+    var info;
+    if (ciclo.aquecendo && !d.modoManual) {
+      info = 'Ciclo atual: ' + formatarDuracao(ciclo.tempoSeg) + ' (máximo ' + horasMaximoCiclo(d) + ' h)';
+    } else if (ciclo.ultimoDuracaoSeg > 0) {
+      info = 'Último ciclo: durou ' + formatarDuracao(ciclo.ultimoDuracaoSeg) +
+        (ciclo.ultimoHaMin >= 0 ? ', terminou há ' + formatarDuracao(ciclo.ultimoHaMin * 60) : '') +
+        (ciclo.esgotado ? ' (encerrado pelo tempo máximo)' : '');
+    } else {
+      info = 'Nenhum ciclo registrado nesta placa ainda';
+    }
+    document.getElementById('cicloInfo').textContent = info;
+
+    ['Baixo', 'Cima'].forEach(function (nome, i) {
+      var m = metades[i] || {};
+      document.getElementById('potencia' + nome).textContent = m.emergencia ? 'emergência'
+        : (m.ligada ? (m.potencia != null ? m.potencia + '%' : 'ligada') : 'desligada');
+      var brasa = document.getElementById('brasa' + nome);
+      brasa.classList.toggle('ligada', !!m.ligada);
+      brasa.setAttribute('fill', m.ligada ? 'var(--accent)' : 'var(--line)');
+    });
   }
 
   var ultimosValores = {};
@@ -1379,7 +1448,11 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       : 'Sem resposta do ESP32 (WiFi)';
     document.getElementById('pillAtualizadoTxt').textContent =
       d.ultimaAtualizacao ? new Date(d.ultimaAtualizacao * 1000).toLocaleTimeString() : '--';
-    if (d.ip) {
+    if (d.rede) {
+      // firmware com rede propria (ESP e o ponto de acesso): nao ha sinal de roteador pra mostrar
+      document.getElementById('subtitulo').textContent = 'Rede ' + d.rede + ' · ' + d.ip + ' · ' +
+        d.clientes + (d.clientes === 1 ? ' aparelho conectado' : ' aparelhos conectados');
+    } else if (d.ip) {
       document.getElementById('subtitulo').textContent = 'WiFi · ' + d.ip + ' · sinal ' + d.rssi + ' dBm';
     }
 
@@ -1399,35 +1472,26 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     // antes da primeira leitura do ESP os limites chegam zerados: sem marcadores ate la
     limitesAtuais = d.limites && d.limites.ligar > d.limites.desligar ? d.limites : null;
 
-    // ordem fixa do firmware WiFi: E1 topo, E1 base, E2 topo, E2 base, BMP180, LM35
-    var desde = d.desdeSeg || [null, null];
-    var pot = d.potencia || [null, null], emerg = d.emergencia || [false, false];
-    aplicarEstagio('E1', sensores[0], sensores[1], 'fillE1', 201, 406, !!d.resistenciaE1, desde[0], pot[0], emerg[0]);
-    aplicarEstagio('E2', sensores[2], sensores[3], 'fillE2', 179, 195, !!d.resistenciaE2, desde[1], pot[1], emerg[1]);
+    aplicarLeito(d);
 
     var vent = document.getElementById('grupoVentoinha');
     vent.style.animation = d.ventoinha ? 'girar 1.1s linear infinite' : 'none';
 
-    ['fluxoSuperior', 'fluxoInferior'].forEach(function (id) {
+    // caminho do ar: entrada, vao entre os tubos, descida pela silica e saida do vapor por baixo
+    ['fluxoEntrada', 'fluxoSobeEsq', 'fluxoSobeDir', 'fluxoEsquerda', 'fluxoDireita', 'vaporEsquerda', 'vaporDireita'].forEach(function (id) {
       var el = document.getElementById(id);
       el.style.opacity = d.ventoinha ? '0.7' : '0';
       el.style.animation = d.ventoinha ? 'fluirAr 0.8s linear infinite' : 'none';
     });
-
-    [['E1', !!d.resistenciaE1], ['E2', !!d.resistenciaE2]].forEach(function (par) {
-      var brasa = document.getElementById('brasa' + par[0]);
-      brasa.classList.toggle('ligada', par[1]);
-      brasa.setAttribute('fill', par[1] ? 'var(--accent)' : 'var(--line)');
+    var vaporQuente = !!(d.ciclo && d.ciclo.aquecendo);
+    ['vaporEsquerda', 'vaporDireita'].forEach(function (id) {
+      document.getElementById(id).setAttribute('stroke', vaporQuente ? 'var(--accent)' : 'var(--ink-dim)');
     });
-
-    var ciclosPendentes = d.cicloIncompleto || [false, false];
-    document.getElementById('pendenteE1').hidden = !ciclosPendentes[0];
-    document.getElementById('pendenteE2').hidden = !ciclosPendentes[1];
 
     // ---------- modo, ventoinhas, resistencias, limites ----------
     renderizarBotoes(d);
     document.getElementById('avisoModo').textContent = d.modoManual
-      ? 'Manual: os botões de resistência, ventoinha 1 e ventoinha 2 comandam as saídas direto.'
+      ? 'Manual: os botões de cada metade de resistências e das ventoinhas comandam as saídas direto.'
       : 'No automático o ESP decide sozinho; resistências e Ventoinha 1 ficam bloqueadas. A Ventoinha 2 (teste) funciona nos dois modos.';
 
     if (ambiente && ambiente.ok) {
@@ -1490,7 +1554,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
           '" title="Clique para ver o histórico">' +
           '<div class="nome">' + s.nome + '</div>' +
           '<div class="valor-principal' + (s.ok ? '' : ' off') + '" id="sensorV1_' + idx + '">' + v1 + '</div>' +
-          (s.nome.indexOf('Topo') !== -1 ? termometroHTML(s.ok ? s.valor1 : null) : '') +
+          (SENSOR_CONTROLE.indexOf(idx) !== -1 ? termometroHTML(s.ok ? s.valor1 : null) : '') +
           linha2 +
           '<canvas class="mini-graf" id="graf_' + idx + '"></canvas>' +
         '</div>';
@@ -1523,14 +1587,25 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   // leituras seguidas sem resposta (~6 s). Ate la a tela fica com a ultima leitura, sem evento.
   var FALHAS_PARA_DESCONECTAR = 3, falhasSeguidas = 0;
 
+  // Uma leitura pode demorar mais que o intervalo de 2 s e chegar depois da seguinte. Sem esta
+  // numeracao, a resposta atrasada (uptime menor) era tomada como reinicio do ESP32.
+  var pedidoAtual = 0, pedidoMostrado = 0;
+
   async function atualizar() {
+    var pedido = ++pedidoAtual;
     var d;
     try {
       var r = await fetchComTimeout('/dados', {}, 4000);
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      d = converterDados(await r.json());
+      var w = await r.json();
+      // atrasada: uma leitura mais nova ja esta na tela. Descarta ANTES de converterDados, que ja
+      // compara com a leitura anterior (detectarEventos): o uptime menor da resposta velha virava
+      // "O ESP32 reiniciou" sem reinicio nenhum.
+      if (pedido < pedidoMostrado) return;
+      d = converterDados(w);
       falhasSeguidas = 0;
     } catch (e) {
+      if (pedido < pedidoMostrado) return;
       falhasSeguidas++;
       if (ultimosDados && falhasSeguidas < FALHAS_PARA_DESCONECTAR) return;
       // sem resposta: mantem a ultima leitura na tela, marcada como desconectada
@@ -1539,16 +1614,16 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         conectado: false, alarmesReconhecidos: reconhecidosLocais, eventos: eventosLocais.slice(0, 30),
       });
     }
+    pedidoMostrado = pedido;
     renderizar(d);
   }
 
   // ---------- barra de status ----------
   var NOMES_ALARME = { falha: 'Falha de funcionamento', saturacao: 'Sílica no fim da vida útil' };
 
-  // " a 42%" (ou " - corte de emergência") pra barra de status
-  function potenciaTexto(d, i) {
-    if (d.emergencia && d.emergencia[i]) return ' - corte de emergência';
-    return d.potencia && d.potencia[i] != null ? ' a ' + d.potencia[i] + '%' : '';
+  // "baixo 58%" / "cima desl." pra barra de status
+  function textoMetade(m) {
+    return m.nome.replace('Metade de ', '') + ' ' + (m.emergencia ? 'emergência' : (m.ligada ? (m.potencia != null ? m.potencia + '%' : 'lig.') : 'desl.'));
   }
 
   function renderizarStatus(d) {
@@ -1582,25 +1657,24 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     document.getElementById('statusModo').className = 'status-bloco status-modo' + (d.modoManual ? ' manual' : '');
     document.getElementById('statusModoTxt').textContent = d.modoManual ? 'MANUAL' : 'AUTOMÁTICO';
 
-    var desde = d.desdeSeg || [null, null];
-    var ciclosPendentes = d.cicloIncompleto || [false, false];
-    function ha(i) { return desde[i] != null ? ' há ' + formatarDuracao(desde[i]) : ''; }
-    // no automatico: tempo do ciclo (soma, sobrevive a reboot) contra o maximo
-    function cicloTexto(i) {
-      var t = d.tempoCiclo && d.tempoCiclo[i];
-      return !d.modoManual && t ? ' · ciclo ' + formatarDuracao(t) + ' de ' + horasMaximoCiclo(d) + ' h' : '';
-    }
-    var esgotados = (d.cicloEsgotado || []).map(function (esg, i) { return esg ? i + 1 : 0; }).filter(Boolean);
+    var ciclo = d.ciclo || {}, metades = d.metades || [];
     var atividade;
     if (!d.conectado) atividade = 'Sem dados do ESP32';
-    else if (d.resistenciaE1 && d.resistenciaE2) atividade = 'Estágios 1 e 2 aquecendo';
-    else if (d.resistenciaE1) atividade = 'Estágio 1 regenerando' + potenciaTexto(d, 0) + ha(0) + cicloTexto(0);
-    else if (d.resistenciaE2) atividade = 'Estágio 2 regenerando' + potenciaTexto(d, 1) + ha(1) + cicloTexto(1);
-    else if (ciclosPendentes[0] || ciclosPendentes[1]) {
-      atividade = 'Ciclo pendente no Estágio ' + (ciclosPendentes[0] ? 1 : 2) + ', esperando esfriar';
-    } else if (esgotados.length) {
-      atividade = 'Em espera · Estágio ' + esgotados.join(' e ') + ' encerrado pelo tempo máximo (' + horasMaximoCiclo(d) + ' h)';
-    } else atividade = 'Em espera, nenhum estágio aquecendo';
+    else if (ciclo.aquecendo) {
+      atividade = (d.modoManual ? 'Aquecendo no manual' : 'Regenerando') + ' · ' + metades.map(textoMetade).join(' / ') +
+        (ciclo.desdeSeg != null ? ' · há ' + formatarDuracao(ciclo.desdeSeg) : '') +
+        (!d.modoManual && ciclo.tempoSeg ? ' · ciclo ' + formatarDuracao(ciclo.tempoSeg) + ' de ' + horasMaximoCiclo(d) + ' h' : '');
+    } else if (ciclo.posVentilacaoSeg > 0) {
+      atividade = 'Ventilando depois do ciclo · faltam ' + formatarDuracao(ciclo.posVentilacaoSeg);
+    } else if (ciclo.pendente) {
+      atividade = 'Ciclo pendente: retoma assim que os sensores forem lidos';
+    } else if (ciclo.esgotado) {
+      atividade = 'Em espera · último ciclo encerrado pelo tempo máximo (' + horasMaximoCiclo(d) + ' h)';
+    } else {
+      var maior = maisUmido(d.sensores || []);
+      atividade = 'Em espera' + (maior && limitesAtuais ? ' · umidade mais alta ' + maior.valor.toFixed(0) +
+        '% (liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%)' : '');
+    }
     var elAtividade = document.getElementById('statusAtividade');
     elAtividade.textContent = atividade;
     elAtividade.title = atividade;
@@ -1792,12 +1866,13 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   });
 
   // ---------- tendencia do processo (grafico fixo na tela) ----------
-  // Mesma ordem dos sensores 0-3 no backend; a cor segue a serie, nunca a posicao na tela.
+  // Mesma ordem dos sensores 0-3 no firmware (de baixo pra cima); a cor segue a serie, nunca a
+  // posicao na tela.
   var SERIES_TENDENCIA = [
-    { rotulo: 'E1 topo', cor: '--serie-1' },
-    { rotulo: 'E1 base', cor: '--serie-2' },
-    { rotulo: 'E2 topo', cor: '--serie-3' },
-    { rotulo: 'E2 base', cor: '--serie-4' },
+    { rotulo: 'Base', cor: '--serie-1' },
+    { rotulo: 'Meio inf.', cor: '--serie-2' },
+    { rotulo: 'Meio sup.', cor: '--serie-3' },
+    { rotulo: 'Topo', cor: '--serie-4' },
   ];
   var tendencia = { metrica: 'v2', horas: 1, dados: null, ocultas: {}, mouseX: null, temporizadorToque: null };
   var canvasTend = document.getElementById('canvasTendencia');
@@ -1831,13 +1906,13 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     if (metrica === 'v3') return [];  // os limites do controle sao em umidade relativa (%)
     if (metrica === 'v1') {
       return [
-        { v: TEMP_DESLIGAR, rotulo: 'emergência ' + TEMP_DESLIGAR + '°C (topo)' },
-        { v: TEMP_RELIGAR, rotulo: 'alvo ' + TEMP_RELIGAR + '°C (topo)' },
+        { v: TEMP_DESLIGAR, rotulo: 'emergência ' + TEMP_DESLIGAR + '°C' },
+        { v: TEMP_RELIGAR, rotulo: 'alvo ' + TEMP_RELIGAR + '°C' },
       ];
     }
     if (!limitesAtuais) return [];
     return [
-      { v: limitesAtuais.ligar, rotulo: 'liga ' + formatarLimite(limitesAtuais.ligar) + '% (topo)' },
+      { v: limitesAtuais.ligar, rotulo: 'liga ' + formatarLimite(limitesAtuais.ligar) + '% (qualquer)' },
       { v: limitesAtuais.desligar, rotulo: 'desliga ' + formatarLimite(limitesAtuais.desligar) + '% (base)' },
     ];
   }
@@ -1950,7 +2025,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       ctx.fillStyle = cor('--ink'); ctx.fillText(SERIES_TENDENCIA[fi.i].rotulo, x0 + 12, fi.y + 4);
     });
 
-    // linhas das resistencias (faixas em que cada estagio aqueceu)
+    // linhas das resistencias (faixas em que cada metade aqueceu)
     var yFaixa0 = margem.t + altura + 15;
     var aquecimento = dados.aquecimento || [[], []];
     [0, 1].forEach(function (e) {
@@ -1963,7 +2038,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         ctx.fillRect(x1, y, Math.max(2, x2 - x1), 9);
       });
       ctx.fillStyle = cor('--ink-dim'); ctx.textAlign = 'right';
-      ctx.fillText('R' + (e + 1), margem.e - 8, y + 8);
+      ctx.fillText(e === 0 ? 'Baixo' : 'Cima', margem.e - 8, y + 8);
     });
 
     // horarios
@@ -2009,7 +2084,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
 
     var aquecendo = [0, 1].filter(function (e) {
       return (g.aquecimento[e] || []).some(function (f) { return ts >= f[0] && ts <= f[1]; });
-    }).map(function (e) { return 'E' + (e + 1); });
+    }).map(function (e) { return e === 0 ? 'baixo' : 'cima'; });
     tooltipTend.innerHTML = '<div style="color:var(--ink-dim);margin-bottom:3px">' + formatarDataHora(linhas[0].p.ts, true) + '</div>' +
       linhas.map(function (l) {
         return '<div><i style="display:inline-block;width:10px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px;background:var(' +
@@ -2023,7 +2098,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     tooltipTend.style.top = (g.margem.t + 6) + 'px';
   }
 
-  // Monta a tendencia a partir do historico do ESP (topo e base dos 2 estagios). As faixas das
+  // Monta a tendencia a partir do historico do ESP (os 4 sensores da silica). As faixas das
   // resistencias sao as que esta pagina viu desde que abriu.
   async function carregarTendencia() {
     if (!historicoWifi) await carregarHistoricoWifi();
@@ -2081,7 +2156,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   if (window.ResizeObserver) new ResizeObserver(function () { desenharTendencia(); }).observe(canvasTend);
 
   // ---------- comandos: botao "enviando" ate a leitura do ESP confirmar, bloqueio com motivo ----------
-  // Rotas do firmware WiFi: /saida-manual?id=0..3 (0 = Estagio 1, 1 = Estagio 2, 2 = Ventoinha 1,
+  // Rotas do firmware: /saida-manual?id=0..3 (0 = metade de baixo, 1 = metade de cima, 2 = Ventoinha 1,
   // 3 = Ventoinha 2) e /modo?manual=0|1.
   function urlSaida(id) {
     return function (ligar) { return '/saida-manual?id=' + id + '&estado=' + (ligar ? 1 : 0); };
@@ -2089,8 +2164,8 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   var COMANDOS = {
     botaoVentoinha: { rotulo: 'Ventoinha 1', url: urlSaida(2), textos: ['Ligada', 'Desligada'] },
     botaoVentoinha2: { rotulo: 'Ventoinha 2', url: urlSaida(3), textos: ['Ligada', 'Desligada'] },
-    botaoResistE1: { rotulo: 'Resistência do Estágio 1', url: urlSaida(0), estagio: 1, textos: ['Ligada', 'Desligada'] },
-    botaoResistE2: { rotulo: 'Resistência do Estágio 2', url: urlSaida(1), estagio: 2, textos: ['Ligada', 'Desligada'] },
+    botaoResistBaixo: { rotulo: 'Metade de baixo', url: urlSaida(0), metade: 'de baixo', textos: ['Ligada', 'Desligada'] },
+    botaoResistCima: { rotulo: 'Metade de cima', url: urlSaida(1), metade: 'de cima', textos: ['Ligada', 'Desligada'] },
     botaoModo: { rotulo: 'Modo de operação', textos: ['Manual', 'Automático'], enviando: 'Mudando...',
       protegido: true, url: function (manual) { return '/modo?manual=' + (manual ? 1 : 0); } },
   };
@@ -2130,8 +2205,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     atualizarBotao('botaoVentoinha', !!d.ventoinha, noAutomatico);
     // no firmware WiFi a Ventoinha 2 (teste) responde nos dois modos
     atualizarBotao('botaoVentoinha2', !!d.ventoinha2, semConexao);
-    atualizarBotao('botaoResistE1', !!d.resistenciaE1, noAutomatico);
-    atualizarBotao('botaoResistE2', !!d.resistenciaE2, noAutomatico);
+    var metades = d.metades || [];
+    atualizarBotao('botaoResistBaixo', !!(metades[0] && metades[0].ligada), noAutomatico);
+    atualizarBotao('botaoResistCima', !!(metades[1] && metades[1].ligada), noAutomatico);
     atualizarBotao('botaoModo', !!d.modoManual, semConexao);
     document.getElementById('botaoModo').classList.toggle('manual', !!d.modoManual);
   }
@@ -2165,11 +2241,11 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       }
       var cmd = COMANDOS[id];
       var ligar = !estadoSaidas[id];
-      if (cmd.estagio && ligar) {
-        var texto = 'No modo manual ela fica ligada até você desligar' +
+      if (cmd.metade && ligar) {
+        var texto = 'No modo manual elas ficam ligadas até você desligar' +
           (limitesAtuais ? ' ou até atingir a temperatura máxima do manual (' + formatarLimite(limitesAtuais.temp) + ' °C)' : '') + '.' +
           (estadoSaidas.botaoVentoinha ? '' : ' Atenção: a Ventoinha 1 está desligada.');
-        var confirmado = await confirmar('Ligar a resistência do Estágio ' + cmd.estagio + '?', texto, 'Ligar resistência');
+        var confirmado = await confirmar('Ligar as resistências da metade ' + cmd.metade + '?', texto, 'Ligar resistências');
         if (!confirmado) return;
       }
       if (cmd.protegido && !(await liberarComPin('PIN para trocar o modo'))) return;
@@ -2292,14 +2368,14 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   // Linhas de referencia do grafico: o que o controle do ESP compara com esse sensor.
   // cor = nome da variavel CSS.
   function referenciasGrafico(dados, metrica) {
-    var topo = dados.nome.indexOf('Topo') !== -1, base = dados.nome.indexOf('Base') !== -1;
-    var refs = [];
-    if (metrica === 'v1' && topo) {
+    var idx = dados.idx, refs = [];
+    var controle = SENSOR_CONTROLE.indexOf(idx) !== -1, silica = idx != null && idx < SENSORES_SILICA;
+    if (metrica === 'v1' && controle) {
       refs.push({ v: TEMP_DESLIGAR, rotulo: 'emergência ' + TEMP_DESLIGAR + '°C', cor: '--danger' });
       refs.push({ v: TEMP_RELIGAR, rotulo: 'alvo ' + TEMP_RELIGAR + '°C', cor: '--accent' });
-    } else if (metrica === 'v2' && limitesAtuais) {
-      if (topo) refs.push({ v: limitesAtuais.ligar, rotulo: 'liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%', cor: '--accent' });
-      if (base) refs.push({ v: limitesAtuais.desligar, rotulo: 'desliga abaixo de ' + formatarLimite(limitesAtuais.desligar) + '%', cor: '--accent-2' });
+    } else if (metrica === 'v2' && limitesAtuais && silica) {
+      refs.push({ v: limitesAtuais.ligar, rotulo: 'liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%', cor: '--accent' });
+      if (idx === S_BASE) refs.push({ v: limitesAtuais.desligar, rotulo: 'desliga abaixo de ' + formatarLimite(limitesAtuais.desligar) + '%', cor: '--accent-2' });
     }
     return refs;
   }
@@ -2466,7 +2542,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       return;
     }
     var dados = {
-      nome: sensor.nome, tipo: sensor.tipo, agora: agoraSeg(), horas: grafico.horas,
+      idx: grafico.sensor, nome: sensor.nome, tipo: sensor.tipo, agora: agoraSeg(), horas: grafico.horas,
       intervalo_gravacao_seg: historicoWifi.dados.intervaloSeg,
       pontos: recortarPeriodo(serieHistorico(grafico.sensor), grafico.horas),
     };

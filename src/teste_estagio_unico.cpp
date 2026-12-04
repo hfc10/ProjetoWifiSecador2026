@@ -16,8 +16,9 @@
  *    baixo = meio inferior, metade de cima = topo), pra segurar a temperatura alvo; a emergencia
  *    corta as duas se QUALQUER sensor passar do limite.
  *  - Manual: liga/desliga cada metade e as ventoinhas pela pagina e ajusta os limites.
- *  - Watchdog (30 s), retomada do ciclo depois de queda de energia, display 20x4, LEDs (amarelo =
- *    aquecendo, vermelho = falha/alerta), pagina web com graficos e atualizacao por OTA (/update).
+ *  - Watchdog (30 s), retomada do ciclo depois de queda de energia, display 20x4 com 3 telas (botao
+ *    TELA, IO4), autoteste (botao TESTE, IO5), LEDs (amarelo = ciclo / manual, vermelho = falha /
+ *    alerta), pagina web com graficos e atualizacao por OTA (/update).
  *
  * Uso: ajuste a rede/senha em include/credenciais.h e grave por USB
  * (pio run -e teste_estagio_unico -t upload) ou pelo navegador em /update com o .bin gerado por
@@ -63,9 +64,14 @@ const char* SENHA_HOTSPOT = WIFI_SENHA;
 #define PINO_VENTOINHA2 11    // RES_4 (TRIAC, Out4) - segunda ventoinha AC (so manual)
 // LEDs da placa (conferido na bancada: GPIO 15 = amarelo, GPIO 16 = vermelho). Ao ligar,
 // testarLeds() acende um de cada vez com o nome e o pino no display.
-#define PINO_LED_AQUECENDO 15   // amarelo: aceso enquanto aquece
+#define PINO_LED_AQUECENDO 15   // amarelo: fixo = ciclo em andamento, piscando = manual/autoteste
 #define PINO_LED_ALARME 16      // vermelho: fixo = FALHA, piscando = ALERTA (ver verificarAlarmes)
 #define PINO_TEMP_PLACA 3     // LM35 embutido na placa (analogico)
+// Botoes (por enquanto nos 2 primeiros previstos na placa). Fecham pro GND ao apertar, com o pull-up
+// interno; se o botao da placa for pro 3,3 V, trocar BOTAO_APERTADO pra HIGH (usa o pull-down).
+#define PINO_BOTAO_TELA 4         // TELA: cada toque passa a tela do display
+#define PINO_BOTAO_AUTOTESTE 5    // TESTE: segurar 3 s inicia o autoteste; um toque cancela
+#define BOTAO_APERTADO LOW
 
 #define TOTAL_METADES 2      // 0 = metade de baixo, 1 = metade de cima
 const int PINOS_RESISTENCIA[TOTAL_METADES] = { PINO_RES_BAIXO, PINO_RES_CIMA };
@@ -174,6 +180,10 @@ bool travaTempoMaximo = false;
 bool posVentilando = false;
 unsigned long inicioPosVentilacaoMs = 0;
 
+// Autoteste em andamento (ver executarAutoteste): o automatico fica parado e a pagina nao mexe nas
+// saidas enquanto ele roda.
+bool autotesteAtivo = false;
+
 // Ultimo ciclo terminado, pro display: quanto durou, a base no fim, se esgotou o tempo e ha quanto
 // tempo foi. Sem relogio (RTC): o "ha quanto tempo" conta os minutos com o secador ligado e e salvo
 // na NVS a cada INTERVALO_SALVAR_DESDE_CICLO_MS, entao sobrevive a queda de energia (o tempo
@@ -249,6 +259,9 @@ const char* NOMES_ETAPA[TOTAL_ETAPAS] = {
 RTC_NOINIT_ATTR uint32_t etapaAtual;
 #define MARCAR(etapa) (etapaAtual = ASSINATURA_ETAPA | (uint32_t)(etapa))
 const char* etapaWatchdog = "";  // preenchida no setup quando o reinicio foi por watchdog/panic
+// Reinicio por travamento (watchdog/panic) ou queda de tensao (brownout): ALERTA (LED vermelho
+// piscando) ate alguem ver a tela de alarmes e passar pra proxima com o botao TELA.
+bool alertaReinicio = false;
 
 // Codigo da ultima desconexao do WiFi (wifi_err_reason_t do ESP-IDF; ex.: 15 = handshake recusado,
 // 201 = rede nao encontrada, 202 = senha/autenticacao recusada). Vai pro Serial e pro LCD.
@@ -888,6 +901,10 @@ void handleExportarCSV() {
 // (teste) nos dois modos.
 void handleSaidaManual() {
   MARCAR(ETAPA_COMANDO);
+  if (autotesteAtivo) {
+    server.send(409, "text/plain", "autoteste em andamento");
+    return;
+  }
   if (!server.hasArg("id") || !server.hasArg("estado")) {
     server.send(400, "text/plain", "faltando id ou estado");
     return;
@@ -924,6 +941,10 @@ void handleSaidaManual() {
 // GET /modo?manual=<0|1> - troca entre automatico (0) e manual (1).
 void handleModo() {
   MARCAR(ETAPA_COMANDO);
+  if (autotesteAtivo) {
+    server.send(409, "text/plain", "autoteste em andamento");
+    return;
+  }
   if (!server.hasArg("manual")) {
     server.send(400, "text/plain", "faltando manual");
     return;
@@ -1124,6 +1145,165 @@ void handleUpdateResultado() {
 }
 
 // ============================================================================
+// Autoteste (botao TESTE, IO5, segurado 3 s)
+// ============================================================================
+// Confere o que da pra conferir sozinho, uma etapa por vez, com o andamento no display:
+//  1. LEDs: amarelo e depois vermelho (confira se acenderam);
+//  2. sensores: os 4 SHT40 com leitura;
+//  3. ventoinha: liga alguns segundos (confira se gira - nao ha sensor de giro);
+//  4. metade de baixo e 5. metade de cima: liga a metade (com a ventoinha) e espera o sensor de
+//     controle dela subir AUTOTESTE_SUBIDA_C. Se nao subir em AUTOTESTE_TEMPO_RESISTENCIA_MS:
+//     resistencia queimada, TRIAC ou fio solto. Baixo primeiro: o ar quente desce, entao aquecer a
+//     de cima antes esquentaria o sensor da de baixo e mascararia o teste dela.
+// Enquanto roda, o automatico fica parado (um ciclo em andamento continua depois, de onde parou) e
+// a pagina nao mexe nas saidas. Um toque no TESTE cancela; qualquer sensor na emergencia encerra.
+// Resistencia reprovada vira FALHA (LED vermelho fixo) ate o proximo autoteste (so na RAM: um
+// reinicio apaga); sensor sem leitura ja e FALHA pelos alarmes normais.
+#define AUTOTESTE_TEMPO_LED_MS 1500
+#define AUTOTESTE_TEMPO_VENTOINHA_MS 8000
+#define AUTOTESTE_SUBIDA_C 3.0f
+#define AUTOTESTE_TEMPO_RESISTENCIA_MS (5UL * 60UL * 1000UL)
+#define AUTOTESTE_TEMPO_RESULTADO_MS (2UL * 60UL * 1000UL)  // resultado no display (ou ate tocar TELA)
+
+enum EtapaAutoteste { AT_LEDS, AT_SENSORES, AT_VENTOINHA, AT_RES_BAIXO, AT_RES_CIMA, TOTAL_ETAPAS_AUTOTESTE };
+int etapaAutoteste = AT_LEDS;
+unsigned long inicioEtapaAutotesteMs = 0;
+float temperaturaInicialAutoteste = NAN;   // do sensor de controle, ao ligar a metade
+bool autotesteComFalha = false;
+bool falhaResistencia[TOTAL_METADES] = { false, false };  // reprovada no ultimo autoteste
+// Tela do resultado: titulo, sensores, metade de baixo, metade de cima
+String resultadoAutoteste[4];
+bool mostrandoResultadoAutoteste = false;
+unsigned long fimAutotesteMs = 0;
+
+const char* NOME_CURTO_METADE[TOTAL_METADES] = { "baixo", "cima" };
+const char* NOME_CURTO_SENSOR[4] = { "base", "meio inf", "meio sup", "topo" };  // indice = IndiceSensor
+
+// "+4.2" / "-0.3"
+String comSinal(float valor) {
+  return (valor >= 0 ? "+" : "") + String(valor, 1);
+}
+
+void desligarSaidasAutoteste() {
+  definirLeito(false);
+  ventoinhaLigada = false;
+}
+
+void entrarEtapaAutoteste(int etapa) {
+  desligarSaidasAutoteste();
+  etapaAutoteste = etapa;
+  inicioEtapaAutotesteMs = millis();
+  if (etapa == AT_VENTOINHA) ventoinhaLigada = true;
+  if (etapa == AT_RES_BAIXO || etapa == AT_RES_CIMA) {
+    int i = etapa - AT_RES_BAIXO;
+    const Sensor &s = sensores[SENSOR_CONTROLE[i]];
+    temperaturaInicialAutoteste = s.ok ? s.temperatura : NAN;
+    ventoinhaLigada = true;  // como num ciclo: o ar leva o calor ate o sensor
+    if (s.ok) {
+      definirMetade(i, true);
+      potencia[i] = 1.0f;    // direto, sem o controle de potencia (o automatico esta parado)
+    }
+  }
+}
+
+void iniciarAutoteste() {
+  autotesteAtivo = true;
+  posVentilando = false;
+  mostrandoResultadoAutoteste = false;
+  autotesteComFalha = false;
+  for (int i = 0; i < TOTAL_METADES; i++) falhaResistencia[i] = false;
+  for (int k = 0; k < 4; k++) resultadoAutoteste[k] = "";
+  Serial.println("Autoteste: iniciado");
+  entrarEtapaAutoteste(AT_LEDS);
+}
+
+// Fim ou cancelamento: desliga tudo e devolve o controle (o automatico retoma um ciclo pendente).
+// O proximo controle de potencia comeca com dtSeg = 0: senao a integral somaria o tempo do teste.
+void encerrarAutoteste(const String &titulo) {
+  desligarSaidasAutoteste();
+  autotesteAtivo = false;
+  ultimoControlePotenciaMs = 0;
+  resultadoAutoteste[0] = titulo;
+  mostrandoResultadoAutoteste = true;
+  fimAutotesteMs = millis();
+  ultimoLcdMs = 0;  // mostra o resultado ja
+  Serial.printf("Autoteste: %s | %s | %s | %s\n", resultadoAutoteste[0].c_str(), resultadoAutoteste[1].c_str(),
+                resultadoAutoteste[2].c_str(), resultadoAutoteste[3].c_str());
+}
+
+void cancelarAutoteste() {
+  encerrarAutoteste("AUTOTESTE CANCELADO");
+}
+
+// Chamada a cada volta do loop enquanto o autoteste roda (os sensores continuam no rodizio normal;
+// com uma metade ligada, o sensor de controle dela e lido a cada ~4 s).
+void executarAutoteste() {
+  unsigned long tempo = millis() - inicioEtapaAutotesteMs;
+
+  float maisQuente = temperaturaMaximaLeito();
+  if (!isnan(maisQuente) && maisQuente >= TEMPERATURA_EMERGENCIA) {
+    autotesteComFalha = true;
+    resultadoAutoteste[3] = "Parou: temp. >" + String((int)TEMPERATURA_EMERGENCIA) + "C";
+    encerrarAutoteste("AUTOTESTE FALHOU");
+    return;
+  }
+
+  switch (etapaAutoteste) {
+    case AT_LEDS:
+      if (tempo >= 2 * AUTOTESTE_TEMPO_LED_MS) entrarEtapaAutoteste(AT_SENSORES);
+      break;
+
+    case AT_SENSORES: {
+      // logo depois de ligar o ESP espera a primeira volta do rodizio (ate 30 s)
+      if (tempo < 2000 || (!leituraInicialCompleta && tempo < 30000)) break;
+      int ruins = 0;
+      int primeiro = 0;
+      for (int k = S_BASE; k <= S_TOPO; k++) {
+        if (!sensores[k].ok && ruins++ == 0) primeiro = k;
+      }
+      if (ruins == 0) resultadoAutoteste[1] = "Sensores OK";
+      else if (ruins == 1) resultadoAutoteste[1] = String("FALHA sens. ") + NOME_CURTO_SENSOR[primeiro];
+      else resultadoAutoteste[1] = String(ruins) + " sensores sem leit.";
+      if (ruins > 0) autotesteComFalha = true;
+      entrarEtapaAutoteste(AT_VENTOINHA);
+      break;
+    }
+
+    case AT_VENTOINHA:
+      if (tempo >= AUTOTESTE_TEMPO_VENTOINHA_MS) entrarEtapaAutoteste(AT_RES_BAIXO);
+      break;
+
+    case AT_RES_BAIXO:
+    case AT_RES_CIMA: {
+      int i = etapaAutoteste - AT_RES_BAIXO;
+      const Sensor &s = sensores[SENSOR_CONTROLE[i]];
+      String &resultado = resultadoAutoteste[2 + i];
+      bool terminou = false;
+      if (isnan(temperaturaInicialAutoteste)) {
+        // sem o sensor de controle nao da pra saber se aqueceu (a metade nem liga)
+        resultado = String("Res.") + NOME_CURTO_METADE[i] + " sem sensor";
+        autotesteComFalha = true;
+        terminou = true;
+      } else if (s.ok && s.temperatura - temperaturaInicialAutoteste >= AUTOTESTE_SUBIDA_C) {
+        resultado = String("Res.") + NOME_CURTO_METADE[i] + " OK " + comSinal(s.temperatura - temperaturaInicialAutoteste) + "C";
+        terminou = true;
+      } else if (tempo >= AUTOTESTE_TEMPO_RESISTENCIA_MS) {
+        resultado = String("FALHA res.") + NOME_CURTO_METADE[i] + " " +
+                    (s.ok ? comSinal(s.temperatura - temperaturaInicialAutoteste) : String("s/leit"));
+        falhaResistencia[i] = true;
+        autotesteComFalha = true;
+        terminou = true;
+      }
+      if (terminou) {
+        if (etapaAutoteste == AT_RES_BAIXO) entrarEtapaAutoteste(AT_RES_CIMA);
+        else encerrarAutoteste(autotesteComFalha ? "AUTOTESTE FALHOU" : "AUTOTESTE OK");
+      }
+      break;
+    }
+  }
+}
+
+// ============================================================================
 // LCD 20x4
 // ============================================================================
 
@@ -1149,10 +1329,29 @@ String textoAlertaRede() {
   return "ALERTA sem WiFi " + String(ultimoMotivoWifi);
 }
 
-// Tela do secador. Linhas 0-2 mudam com a situacao (repouso, regenerando, ventilando, manual);
-// a linha 3 (rodape) alterna a cada INTERVALO_RODAPE_MS entre a rede e os ciclos feitos, e com
-// alarme ativo alterna so entre os alarmes. Detalhe de cada sensor fica na pagina web.
+// Display: 3 telas trocadas pelo botao TELA (IO4), mais a de alarmes, que so entra na volta com
+// alarme ativo (logo depois da principal). Sem tocar no botao por TEMPO_VOLTAR_TELA_MS, volta
+// sozinho pra principal. Ao trocar, a 1a linha mostra o nome e o numero da tela por TEMPO_TITULO_MS.
+//  1. Situacao: muda com o estado (repouso, regenerando, ventilando, manual); a linha de baixo
+//     (rodape) alterna a cada INTERVALO_RODAPE_MS entre a rede e os ciclos feitos, e com alarme
+//     ativo alterna so entre os alarmes.
+//  2. Sensores: a coluna de cima pra baixo - temperatura, umidade relativa e absoluta (g/m3).
+//  3. Sistema: ciclos, limites, rede, tempo ligado e temperatura da placa.
+// O autoteste tem tela propria enquanto roda, e o resultado fica ate tocar TELA.
 #define INTERVALO_RODAPE_MS 3000
+#define TEMPO_VOLTAR_TELA_MS 60000UL
+#define TEMPO_TITULO_MS 1500
+#define TEMPO_DICA_MS 2500
+#define MAXIMO_ALARMES 12
+enum Tela { TELA_SITUACAO, TELA_ALARMES, TELA_SENSORES, TELA_SISTEMA };
+const char* NOMES_TELA[] = { "SITUACAO", "ALARMES", "SENSORES", "SISTEMA" };
+const char* NUMERO_TELA[] = { "1/3", "", "2/3", "3/3" };
+Tela telaAtual = TELA_SITUACAO;
+unsigned long ultimoToqueTelaMs = 0;
+bool mostrandoTitulo = false;
+unsigned long tituloDesdeMs = 0;
+String dicaTexto;               // aviso rapido na linha de baixo (ex.: "Segure 3s: autoteste")
+unsigned long dicaDesdeMs = 0;
 #define TEMPERATURA_PLACA_ALERTA 70.0f   // LM35 da placa (caixa no sol, ventilacao ruim)
 
 // "1h52"
@@ -1187,11 +1386,18 @@ String alinhar(const String &esq, const String &dir) {
 
 // Alarmes ativos, primeiro as falhas:
 //  - FALHA = algo nao funciona (LED vermelho fixo): temperatura de emergencia, sensor sem leitura,
-//    placa quente;
+//    placa quente, resistencia reprovada no autoteste;
 //  - ALERTA = funciona, mas precisa de atencao (LED vermelho piscando): ultimo ciclo esgotou o tempo
-//    sem secar, sem WiFi (so no hotspot).
-// O texto vai pro rodape do display. Com lista == nullptr so marca falha/alerta (pro LED, a cada volta
-// do loop, sem montar texto).
+//    sem secar, sem WiFi (so no hotspot), reinicio por travamento ou queda de tensao.
+// O texto vai pro rodape e pra tela de alarmes. Com lista == nullptr so marca falha/alerta (pro LED,
+// a cada volta do loop, sem montar texto).
+String textoAlertaReinicio() {
+  if (strcmp(motivoReinicio, "brownout") == 0) return "ALERTA queda tensao";
+  String t = strcmp(motivoReinicio, "panic") == 0 ? "ALERTA panic" : "ALERTA WDT";
+  if (etapaWatchdog[0]) t += String(" ") + etapaWatchdog;
+  return t;
+}
+
 void verificarAlarmes(String *lista, int maximo, int &n, bool &falha, bool &alerta) {
   n = 0;
   falha = false;
@@ -1217,22 +1423,39 @@ void verificarAlarmes(String *lista, int maximo, int &n, bool &falha, bool &aler
       if (marcar(true)) lista[n++] = "FALHA placa " + String((int)s.temperatura) + "C";
     }
   }
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    if (falhaResistencia[i] && marcar(true)) lista[n++] = String("FALHA resist. ") + NOME_CURTO_METADE[i];
+  }
   if (cicloEsgotado) {
     if (marcar(false)) lista[n++] = "ALERTA ciclo esgotou";
   }
   if (alertaRede()) {
     if (marcar(false)) lista[n++] = textoAlertaRede();
   }
+  if (alertaReinicio) {
+    if (marcar(false)) lista[n++] = textoAlertaReinicio();
+  }
 }
 
-// LEDs, a cada volta do loop: amarelo aceso enquanto aquece (automatico ou manual); vermelho fixo
-// com FALHA, piscando (1 Hz) com ALERTA. Falha tem prioridade.
+// LEDs, a cada volta do loop:
+//  - amarelo fixo = ciclo em andamento (aquecendo ou na ventilacao depois); piscando = fora do
+//    automatico (modo manual ou autoteste);
+//  - vermelho fixo = FALHA, piscando = ALERTA (falha tem prioridade).
+// Piscando = 1 Hz. Na etapa dos LEDs do autoteste, acende um de cada vez.
 void atualizarLeds() {
+  if (autotesteAtivo && etapaAutoteste == AT_LEDS) {
+    bool amarelo = millis() - inicioEtapaAutotesteMs < AUTOTESTE_TEMPO_LED_MS;
+    digitalWrite(PINO_LED_AQUECENDO, amarelo ? HIGH : LOW);
+    digitalWrite(PINO_LED_ALARME, amarelo ? LOW : HIGH);
+    return;
+  }
   int n;
   bool falha, alerta;
   verificarAlarmes(nullptr, 0, n, falha, alerta);
   bool piscaAceso = (millis() / 500) % 2 == 0;
-  digitalWrite(PINO_LED_AQUECENDO, leitoAquecendo() ? HIGH : LOW);
+  bool foraDoAutomatico = modoManual || autotesteAtivo;
+  bool cicloEmAndamento = leitoAquecendo() || posVentilando;
+  digitalWrite(PINO_LED_AQUECENDO, (foraDoAutomatico ? piscaAceso : cicloEmAndamento) ? HIGH : LOW);
   digitalWrite(PINO_LED_ALARME, (falha || (alerta && piscaAceso)) ? HIGH : LOW);
 }
 
@@ -1255,49 +1478,60 @@ void testarLeds() {
 
 String rodape() {
   unsigned long vez = millis() / INTERVALO_RODAPE_MS;
-  String alarmes[8];
+  String alarmes[MAXIMO_ALARMES];
   int na;
   bool falha, alerta;
-  verificarAlarmes(alarmes, 8, na, falha, alerta);
+  verificarAlarmes(alarmes, MAXIMO_ALARMES, na, falha, alerta);
   if (na > 0) return alarmes[vez % na];
   String itens[4];
   int n = itensRede(itens, 0);
   itens[n++] = "Ciclos feitos: " + String(ciclosRegeneracao);
-  if (etapaWatchdog[0]) itens[n++] = String("Reinicio WDT: ") + etapaWatchdog;
   return itens[vez % n];
 }
 
-void atualizarLCD() {
-  if (millis() - ultimoLcdMs < INTERVALO_LCD_MS) return;
-  ultimoLcdMs = millis();
+// Umidade absoluta (g/m3) pela formula de Magnus - a mesma da pagina.
+float umidadeAbsoluta(float temperatura, float umidadeRelativa) {
+  float saturacao = 6.112f * expf(17.62f * temperatura / (243.12f + temperatura));
+  return 216.7f * (umidadeRelativa / 100.0f) * saturacao / (273.15f + temperatura);
+}
 
+// "5h12" ate 1 dia, depois "3d04h"
+String tempoLigado() {
+  unsigned long seg = millis() / 1000;
+  if (seg < 86400UL) return duracaoHM(seg);
+  char b[16];
+  snprintf(b, sizeof(b), "%lud%02luh", seg / 86400UL, (seg / 3600UL) % 24UL);
+  return b;
+}
+
+// Tela 1: situacao (muda com o estado do secador)
+void telaSituacao(String l[4]) {
   const Sensor &controleBaixo = sensores[SENSOR_CONTROLE[0]];
   const Sensor &controleCima = sensores[SENSOR_CONTROLE[1]];
   const Sensor &base = sensores[S_BASE];
-  String l0, l1, l2;
 
   if (modoManual) {
-    l0 = "MANUAL (pela pagina)";
-    l1 = String("Baixo ") + (metadeAquecendo[0] ? "ON " : "OFF") + "  Cima " + (metadeAquecendo[1] ? "ON" : "OFF");
-    l2 = String("Vent ") + (ventoinhaLigada ? "ON " : "OFF") + "  T " + tempCurta(controleBaixo) + "/" +
-         tempCurta(controleCima) + "C";
+    l[0] = "MANUAL (pela pagina)";
+    l[1] = String("Baixo ") + (metadeAquecendo[0] ? "ON " : "OFF") + "  Cima " + (metadeAquecendo[1] ? "ON" : "OFF");
+    l[2] = String("Vent ") + (ventoinhaLigada ? "ON " : "OFF") + "  T " + tempCurta(controleBaixo) + "/" +
+           tempCurta(controleCima) + "C";
   } else if (leitoAquecendo()) {
     // T e Pot: metade de baixo / metade de cima (T = sensor de controle de cada uma)
-    l0 = alinhar("REGENERANDO", duracaoHM((uint32_t)segundosCiclo));
-    l1 = "T " + tempCurta(controleBaixo) + "/" + tempCurta(controleCima) + "C  Pot " +
-         String((int)(potencia[0] * 100 + 0.5f)) + "/" + String((int)(potencia[1] * 100 + 0.5f)) + "%";
-    l2 = "Base " + umidCurta(base) + " (fim " + String((int)lroundf(limiteDesligarUmidade)) + "%)";
+    l[0] = alinhar("REGENERANDO", duracaoHM((uint32_t)segundosCiclo));
+    l[1] = "T " + tempCurta(controleBaixo) + "/" + tempCurta(controleCima) + "C  Pot " +
+           String((int)(potencia[0] * 100 + 0.5f)) + "/" + String((int)(potencia[1] * 100 + 0.5f)) + "%";
+    l[2] = "Base " + umidCurta(base) + " (fim " + String((int)lroundf(limiteDesligarUmidade)) + "%)";
   } else if (posVentilando) {
     unsigned long passado = millis() - inicioPosVentilacaoMs;
     unsigned long resta = passado < TEMPO_POS_VENTILACAO_MS ? (TEMPO_POS_VENTILACAO_MS - passado) / 1000 : 0;
     char relogio[8];
     snprintf(relogio, sizeof(relogio), "%lu:%02lu", resta / 60, resta % 60);
-    l0 = alinhar("VENTILANDO", relogio);
-    l1 = ultimoCicloEsgotou ? "Ciclo esgotou tempo" : "Ciclo concluido";
-    l2 = "Durou " + duracaoHM(duracaoUltimoCicloS) +
-         (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
+    l[0] = alinhar("VENTILANDO", relogio);
+    l[1] = ultimoCicloEsgotou ? "Ciclo esgotou tempo" : "Ciclo concluido";
+    l[2] = "Durou " + duracaoHM(duracaoUltimoCicloS) +
+           (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
   } else {
-    l0 = "AUTOMATICO   Repouso";
+    l[0] = "AUTOMATICO   Repouso";
     // sensor mais umido x limite de ligar: quanto falta pra regenerar
     float maior = NAN;
     const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
@@ -1305,17 +1539,238 @@ void atualizarLCD() {
       const Sensor &s = sensores[IDX[k]];
       if (s.ok && (isnan(maior) || s.umidadeOuPressao > maior)) maior = s.umidadeOuPressao;
     }
-    if (!leituraInicialCompleta) l1 = "Lendo sensores...";
-    else if (isnan(maior)) l1 = "Umid --";
-    else l1 = "Umid " + String((int)lroundf(maior)) + "% liga a " + String((int)lroundf(limiteLigarUmidade)) + "%";
-    if (duracaoUltimoCicloS == 0) l2 = "Nenhum ciclo ainda";
-    else l2 = "Ultimo " + duracaoHM(duracaoUltimoCicloS) + " ha " + haQuanto(minutosDesdeUltimoCiclo());  // "Ultimo 1h52 ha 25min"
+    if (!leituraInicialCompleta) l[1] = "Lendo sensores...";
+    else if (isnan(maior)) l[1] = "Umid --";
+    else l[1] = "Umid " + String((int)lroundf(maior)) + "% liga a " + String((int)lroundf(limiteLigarUmidade)) + "%";
+    if (duracaoUltimoCicloS == 0) l[2] = "Nenhum ciclo ainda";
+    else l[2] = "Ultimo " + duracaoHM(duracaoUltimoCicloS) + " ha " + haQuanto(minutosDesdeUltimoCiclo());  // "Ultimo 1h52 ha 25min"
+  }
+  l[3] = rodape();
+}
+
+// Tela de alarmes: 3 por vez, alternando a cada INTERVALO_RODAPE_MS se tiver mais
+void telaAlarmes(String l[4]) {
+  String alarmes[MAXIMO_ALARMES];
+  int n;
+  bool falha, alerta;
+  verificarAlarmes(alarmes, MAXIMO_ALARMES, n, falha, alerta);
+  if (n == 0) {
+    l[0] = "ALARMES";
+    l[1] = "Nenhum alarme ativo";
+    return;
+  }
+  int paginas = (n + 2) / 3;
+  int p = (millis() / INTERVALO_RODAPE_MS) % paginas;
+  l[0] = "ALARMES (" + String(n) + ")";
+  if (paginas > 1) l[0] = alinhar(l[0], String(p + 1) + "/" + String(paginas));
+  for (int k = 0; k < 3 && p * 3 + k < n; k++) l[1 + k] = alarmes[p * 3 + k];
+}
+
+// Tela 2: a coluna de cima pra baixo, como no desenho da pagina. "Topo   62C  12%  15g"
+void telaSensores(String l[4]) {
+  const int ORDEM[4] = { S_TOPO, S_MEIO_SUPERIOR, S_MEIO_INFERIOR, S_BASE };
+  const char* NOMES[4] = { "Topo", "M.sup", "M.inf", "Base" };
+  for (int k = 0; k < 4; k++) {
+    const Sensor &s = sensores[ORDEM[k]];
+    char b[32];
+    if (!s.ok) {
+      snprintf(b, sizeof(b), "%-5s  %s", NOMES[k], leituraInicialCompleta ? "sem leitura" : "lendo...");
+    } else {
+      snprintf(b, sizeof(b), "%-5s%4ldC%4ld%%%4ldg", NOMES[k], lroundf(s.temperatura), lroundf(s.umidadeOuPressao),
+               lroundf(umidadeAbsoluta(s.temperatura, s.umidadeOuPressao)));
+    }
+    l[k] = b;
+  }
+}
+
+// Tela 3: sistema
+void telaSistema(String l[4]) {
+  String ultimo = duracaoUltimoCicloS ? duracaoHM(duracaoUltimoCicloS) : String("--");
+  l[0] = alinhar("Ciclos " + String(ciclosRegeneracao), "ult " + ultimo);
+  l[1] = "Liga " + String((int)lroundf(limiteLigarUmidade)) + "%  Desl " +
+         String((int)lroundf(limiteDesligarUmidade)) + "%";
+  if (alertaRede()) {
+    l[2] = textoAlertaRede();
+  } else {
+    String itens[4];
+    int n = itensRede(itens, 0);
+    l[2] = n > 0 ? itens[(millis() / INTERVALO_RODAPE_MS) % n] : String("");
+  }
+  String placa = "--";
+  for (int i = 0; i < TOTAL_SENSORES; i++) {
+    if (sensores[i].tipo == TIPO_LM35 && sensores[i].ok) placa = String((int)lroundf(sensores[i].temperatura)) + "C";
+  }
+  l[3] = alinhar("Ligado " + tempoLigado(), "Pl " + placa);
+}
+
+// Tela do autoteste em andamento
+void telaAutoteste(String l[4]) {
+  const char* NOMES[TOTAL_ETAPAS_AUTOTESTE] = { "LEDs", "Sensores", "Ventoinha", "Metade de baixo", "Metade de cima" };
+  unsigned long tempo = millis() - inicioEtapaAutotesteMs;
+  l[0] = alinhar("AUTOTESTE", String(etapaAutoteste + 1) + "/" + String(TOTAL_ETAPAS_AUTOTESTE));
+  l[1] = NOMES[etapaAutoteste];
+  switch (etapaAutoteste) {
+    case AT_LEDS:
+      l[2] = tempo < AUTOTESTE_TEMPO_LED_MS ? "Amarelo aceso?" : "Vermelho aceso?";
+      break;
+    case AT_SENSORES:
+      l[2] = "Lendo...";
+      break;
+    case AT_VENTOINHA:
+      l[2] = "Esta girando?";
+      break;
+    default: {
+      int i = etapaAutoteste - AT_RES_BAIXO;
+      const Sensor &s = sensores[SENSOR_CONTROLE[i]];
+      unsigned long resta = tempo < AUTOTESTE_TEMPO_RESISTENCIA_MS ? (AUTOTESTE_TEMPO_RESISTENCIA_MS - tempo) / 1000 : 0;
+      char relogio[8];
+      snprintf(relogio, sizeof(relogio), "%lu:%02lu", resta / 60, resta % 60);
+      l[1] = alinhar(NOMES[etapaAutoteste], relogio);
+      if (s.ok && !isnan(temperaturaInicialAutoteste)) {
+        l[2] = String(i == 0 ? "M.inf " : "Topo ") + tempCurta(s) + "C  " +
+               comSinal(s.temperatura - temperaturaInicialAutoteste) + "C";
+      } else {
+        l[2] = "Sem leitura";
+      }
+      break;
+    }
+  }
+  l[3] = "TESTE: cancela";
+}
+
+void atualizarLCD() {
+  if (millis() - ultimoLcdMs < INTERVALO_LCD_MS) return;
+  ultimoLcdMs = millis();
+
+  if (telaAtual != TELA_SITUACAO && millis() - ultimoToqueTelaMs >= TEMPO_VOLTAR_TELA_MS) telaAtual = TELA_SITUACAO;
+  if (mostrandoResultadoAutoteste && millis() - fimAutotesteMs >= AUTOTESTE_TEMPO_RESULTADO_MS) {
+    mostrandoResultadoAutoteste = false;
   }
 
-  lcdLinha(0, l0);
-  lcdLinha(1, l1);
-  lcdLinha(2, l2);
-  lcdLinha(3, rodape());
+  String l[4];
+  if (autotesteAtivo) {
+    telaAutoteste(l);
+  } else if (mostrandoResultadoAutoteste) {
+    for (int k = 0; k < 4; k++) l[k] = resultadoAutoteste[k];
+  } else {
+    switch (telaAtual) {
+      case TELA_ALARMES: telaAlarmes(l); break;
+      case TELA_SENSORES: telaSensores(l); break;
+      case TELA_SISTEMA: telaSistema(l); break;
+      default: telaSituacao(l); break;
+    }
+    if (mostrandoTitulo && millis() - tituloDesdeMs < TEMPO_TITULO_MS) {
+      l[0] = alinhar(String("> ") + NOMES_TELA[telaAtual], NUMERO_TELA[telaAtual]);
+    } else {
+      mostrandoTitulo = false;
+    }
+  }
+  if (dicaTexto.length() > 0) {
+    if (millis() - dicaDesdeMs < TEMPO_DICA_MS) l[3] = dicaTexto;
+    else dicaTexto = "";
+  }
+  for (int k = 0; k < 4; k++) lcdLinha(k, l[k]);
+}
+
+// ============================================================================
+// Botoes
+// ============================================================================
+// TELA (IO4): cada toque passa a tela (situacao -> alarmes, se houver -> sensores -> sistema). Saindo
+// da tela de alarmes, o alerta de reinicio e dado como visto. Com o resultado do autoteste na tela,
+// o toque so fecha o resultado.
+// TESTE (IO5): segurar TEMPO_SEGURAR_AUTOTESTE_MS inicia o autoteste; um toque com ele rodando
+// cancela. Um botao que ja esta apertado ao ligar (travado ou com a ligacao invertida) e ignorado
+// ate ser visto solto: assim nunca dispara o autoteste sozinho.
+#define TEMPO_DEBOUNCE_MS 50
+#define TEMPO_SEGURAR_AUTOTESTE_MS 3000
+
+enum EventoBotao { BOTAO_NADA, BOTAO_APERTOU, BOTAO_SOLTOU_RAPIDO, BOTAO_SEGUROU };
+
+struct Botao {
+  uint8_t pino;
+  bool leitura;            // ultima leitura do pino (true = apertado)
+  unsigned long mudouMs;   // quando a leitura mudou (debounce)
+  bool apertado;           // estado sem o repique do contato
+  unsigned long apertouMs;
+  bool segurouAvisado;     // BOTAO_SEGUROU ja saiu neste aperto
+  bool liberado;           // ja foi visto solto desde que o ESP ligou
+};
+Botao botaoTela = { PINO_BOTAO_TELA, false, 0, false, 0, false, false };
+Botao botaoAutoteste = { PINO_BOTAO_AUTOTESTE, false, 0, false, 0, false, false };
+
+EventoBotao lerBotao(Botao &b) {
+  unsigned long agora = millis();
+  bool leitura = digitalRead(b.pino) == BOTAO_APERTADO;
+  if (leitura != b.leitura) {
+    b.leitura = leitura;
+    b.mudouMs = agora;
+  }
+  if (agora - b.mudouMs < TEMPO_DEBOUNCE_MS) return BOTAO_NADA;  // ainda repicando
+
+  if (!leitura) {
+    bool estavaApertado = b.apertado;
+    bool valia = b.liberado;
+    b.apertado = false;
+    b.liberado = true;
+    return (estavaApertado && valia && !b.segurouAvisado) ? BOTAO_SOLTOU_RAPIDO : BOTAO_NADA;
+  }
+  if (!b.liberado) return BOTAO_NADA;
+  if (!b.apertado) {
+    b.apertado = true;
+    b.apertouMs = agora;
+    b.segurouAvisado = false;
+    return BOTAO_APERTOU;
+  }
+  if (!b.segurouAvisado && agora - b.apertouMs >= TEMPO_SEGURAR_AUTOTESTE_MS) {
+    b.segurouAvisado = true;
+    return BOTAO_SEGUROU;
+  }
+  return BOTAO_NADA;
+}
+
+void mostrarDica(const String &texto) {
+  dicaTexto = texto;
+  dicaDesdeMs = millis();
+  ultimoLcdMs = 0;
+}
+
+void avancarTela() {
+  ultimoToqueTelaMs = millis();
+  ultimoLcdMs = 0;  // redesenha ja
+  if (mostrandoResultadoAutoteste) {
+    mostrandoResultadoAutoteste = false;
+    telaAtual = TELA_SITUACAO;
+    return;
+  }
+  int n;
+  bool falha, alerta;
+  verificarAlarmes(nullptr, 0, n, falha, alerta);
+  switch (telaAtual) {
+    case TELA_SITUACAO: telaAtual = (falha || alerta) ? TELA_ALARMES : TELA_SENSORES; break;
+    case TELA_ALARMES:
+      alertaReinicio = false;  // visto
+      telaAtual = TELA_SENSORES;
+      break;
+    case TELA_SENSORES: telaAtual = TELA_SISTEMA; break;
+    default: telaAtual = TELA_SITUACAO; break;
+  }
+  mostrandoTitulo = telaAtual != TELA_ALARMES;  // a de alarmes ja tem titulo
+  tituloDesdeMs = millis();
+}
+
+void tratarBotoes() {
+  if (lerBotao(botaoTela) == BOTAO_APERTOU && !autotesteAtivo) avancarTela();
+
+  EventoBotao e = lerBotao(botaoAutoteste);
+  if (autotesteAtivo) {
+    if (e == BOTAO_SOLTOU_RAPIDO) cancelarAutoteste();
+  } else if (e == BOTAO_SEGUROU) {
+    dicaTexto = "";
+    iniciarAutoteste();
+    ultimoLcdMs = 0;
+  } else if (e == BOTAO_APERTOU) {
+    mostrarDica("Segure 3s: autoteste");
+  }
 }
 
 // ============================================================================
@@ -1418,6 +1873,7 @@ void setup() {
     etapaWatchdog = NOMES_ETAPA[etapaAtual & 0xFFFFFUL];
     Serial.printf("Travou na etapa: %s\n", etapaWatchdog);
   }
+  alertaReinicio = reinicioPorTravamento || strcmp(motivoReinicio, "brownout") == 0;
   MARCAR(ETAPA_LOOP);
   Wire.begin(40, 41);  // SDA=IO40, SCL=IO41
 
@@ -1452,6 +1908,8 @@ void setup() {
   pinMode(PINO_LED_AQUECENDO, OUTPUT);
   pinMode(PINO_LED_ALARME, OUTPUT);
   pinMode(PINO_VENTOINHA2, OUTPUT);
+  pinMode(PINO_BOTAO_TELA, BOTAO_APERTADO == LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
+  pinMode(PINO_BOTAO_AUTOTESTE, BOTAO_APERTADO == LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
   aplicarSaidas();
 
   lcd.init();
@@ -1539,10 +1997,12 @@ void loop() {
     MARCAR(ETAPA_SENSORES);
     atualizarProximoSensor();
     MARCAR(ETAPA_CONTROLE);
-    if (!semSupervisao) controlarCiclo();
+    if (!autotesteAtivo && !semSupervisao) controlarCiclo();
   }
+  if (autotesteAtivo) executarAutoteste();
 
   if (semSupervisao) {
+    if (autotesteAtivo) cancelarAutoteste();
     for (int i = 0; i < TOTAL_METADES; i++) definirMetade(i, false);
     ventoinhaLigada = false;
     ventoinha2Ligada = false;
@@ -1555,6 +2015,7 @@ void loop() {
   }
 
   MARCAR(ETAPA_LCD);
+  tratarBotoes();
   atualizarLeds();
   atualizarLCD();
   MARCAR(ETAPA_LOOP);

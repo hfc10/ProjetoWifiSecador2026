@@ -54,8 +54,9 @@ Placa "Secador de Ar V1.1", ESP32-S3 (`esp32-s3-devkitc-1`).
 |---|---|
 | Resistências metade de baixo / metade de cima (4 cada) | GPIO14 / GPIO13 |
 | Ventoinha 1 / saída 4 (teste, futura válvula) | GPIO12 / GPIO11 |
-| LED amarelo (aquecendo) / LED vermelho (alarme) | GPIO15 / GPIO16 |
-| Botões BT1–BT4 (pads na placa, ainda sem função no firmware) | GPIO4–7 |
+| LED amarelo (ciclo / manual) / LED vermelho (alarme) | GPIO15 / GPIO16 |
+| Botão TELA / botão TESTE (fecham para o GND, pull-up interno) | GPIO4 / GPIO5 |
+| Botões BT3–BT4 (pads na placa, sem função) | GPIO6–7 |
 | LM35 (analógico) | GPIO3 |
 | I2C SDA / SCL | GPIO40 / GPIO41 |
 | RS-485 RX2 / TX2 | GPIO38 / GPIO37 |
@@ -105,13 +106,41 @@ leitura do SHT40 com CRC errado é descartada; 30 min sem WiFi desligam tudo e p
 enviadas se o aparelho estiver recebendo: um celular ou PC que para de responder não trava mais o
 loop (antes isso fazia o watchdog reiniciar o ESP umas 4–5 h depois de ligar).
 
-**Display 20x4:** estado (repouso / regenerando / ventilando / manual) com o tempo, temperatura e
-potência de cada metade, umidade contra os limites e o último ciclo. O rodapé alterna o IP e os
-ciclos feitos e, com alarme, mostra só os alarmes.
+**Display 20x4:** 3 telas, trocadas pelo botão **TELA** (GPIO4). Sem mexer por 60 s, volta sozinho
+para a primeira. Ao trocar, a primeira linha mostra por 1,5 s o nome e o número da tela.
 
-**LEDs:** amarelo aceso enquanto aquece; vermelho **fixo** em falha (sensor sem leitura,
-emergência, placa acima de 70 °C) e **piscando** em alerta (ciclo esgotado, sem WiFi). Ao ligar,
-cada LED acende 2 s, com o nome no display.
+1. **Situação:** estado (repouso / regenerando / ventilando / manual) com o tempo, temperatura e
+   potência de cada metade, umidade contra os limites e o último ciclo. O rodapé alterna o IP e os
+   ciclos feitos e, com alarme, mostra só os alarmes.
+2. **Sensores:** a coluna de cima para baixo, com temperatura, umidade relativa e umidade absoluta
+   (g/m³) de cada sensor.
+3. **Sistema:** ciclos feitos e duração do último, limites de ligar e desligar, IP (ou o alerta de
+   WiFi), tempo ligado e temperatura da placa.
+
+Com alarme ativo, entra uma **tela de alarmes** logo depois da primeira (3 por vez).
+
+**LEDs:**
+
+| LED | Fixo | Piscando (1 Hz) |
+|---|---|---|
+| Amarelo | Ciclo em andamento (aquecendo ou na ventilação depois) | Fora do automático: manual ou autoteste |
+| Vermelho | **Falha:** emergência, sensor sem leitura, placa acima de 70 °C, resistência reprovada no autoteste | **Alerta:** ciclo esgotado, sem WiFi, reinício por watchdog/panic ou queda de tensão |
+
+Os dois apagados = em espera. O alerta de reinício fica até alguém passar pela tela de alarmes com o
+botão TELA. Ao ligar, cada LED acende 2 s, com o nome no display.
+
+**Autoteste** (segurar o botão **TESTE**, GPIO5, por 3 s; um toque cancela):
+
+1. LEDs: amarelo e depois vermelho.
+2. Sensores: os 4 SHT40 precisam ter leitura.
+3. Ventoinha: liga 8 s (conferir se gira).
+4. Metade de baixo e 5. metade de cima: liga a metade com a ventoinha e espera o sensor de controle
+   dela subir 3 °C, em até 5 min. Se não subir: resistência, TRIAC ou fio.
+
+Enquanto roda, o automático fica parado (um ciclo em andamento continua depois) e a página não mexe
+nas saídas. O resultado fica no display por 2 min ou até tocar TELA. Resistência reprovada vira falha
+até o próximo autoteste. Um botão já apertado ao ligar é ignorado até ser solto, para nunca
+disparar o autoteste sozinho.
 
 ### Parâmetros (`teste_estagio_unico.cpp`)
 
@@ -131,6 +160,8 @@ cada LED acende 2 s, com o nome no display.
 | `HIST_TAMANHO` × `HIST_INTERVALO_MS` | 720 × 2 min | Histórico de 24 h (RAM) |
 | `ESPERA_ENVIO_MS` | 2000 | Espera máxima por um aparelho lento antes de abandonar a resposta |
 | `TEMPERATURA_PLACA_ALERTA` | 70 | Falha "placa quente" (LM35, °C) |
+| `AUTOTESTE_SUBIDA_C` / `AUTOTESTE_TEMPO_RESISTENCIA_MS` | 3 / 5 min | Subida mínima de cada metade no autoteste |
+| `TEMPO_VOLTAR_TELA_MS` | 60 s | Display volta sozinho para a tela 1 |
 | `WIFI_TIMEOUT_SEGURANCA_MS` | 30 min | Desliga tudo sem WiFi |
 | `POTENCIA_WIFI` | 19,5 dBm | Potência de transmissão (máximo) |
 
@@ -166,7 +197,7 @@ página viu desde que abriu.
 | `GET/POST /update` | OTA |
 
 Se o watchdog disparar, o ESP guarda **em que etapa travou** (página, histórico, sensores,
-controle, display...). Ela aparece no rodapé do display (`Reinicio WDT: ...`), no Serial e em
+controle, display...). Ela aparece como alerta no display (`ALERTA WDT ...`), no Serial e em
 `/dados` (`etapaReinicio`). Sem WiFi, o rodapé do display mostra `ALERTA sem WiFi NN` com o código
 do motivo (`wifi_err_reason_t`: 201 = rede não encontrada, 202–204 = autenticação recusada).
 
@@ -194,7 +225,7 @@ Modbus RTU) foram retirados. Eles continuam no histórico do Git (commit `a722f6
 
 ## Pendências
 
-- Funções dos botões (BT1–BT4) e dos LEDs.
+- Pinos definitivos dos botões (hoje TELA e TESTE estão nos pads de GPIO4 e GPIO5).
 - Versão com a rede própria do secador, depois da fonte nova.
 - Relés de contato seco (falha fail-safe, regenerando, saturação) e Modbus RTU para o SCADA.
 - Válvula 9 e sensor de pressão: regenerar só na expiração do transformador.

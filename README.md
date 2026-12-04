@@ -138,9 +138,18 @@ botão TELA. Ao ligar, cada LED acende 2 s, com o nome no display.
    dela subir 3 °C, em até 5 min. Se não subir: resistência, TRIAC ou fio.
 
 Enquanto roda, o automático fica parado (um ciclo em andamento continua depois) e a página não mexe
-nas saídas. O resultado fica no display por 2 min ou até tocar TELA. Resistência reprovada vira falha
-até o próximo autoteste. Um botão já apertado ao ligar é ignorado até ser solto, para nunca
-disparar o autoteste sozinho.
+nas saídas. O resultado fica no display por 2 min ou até tocar TELA. Um botão já apertado ao ligar é
+ignorado até ser solto, para nunca disparar o autoteste sozinho.
+
+O autoteste para antes do fim se: você der um toque no TESTE (cancela), algum sensor passar de
+105 °C, faltar WiFi por 30 min (só no hotspot) ou o ESP reiniciar (não recomeça sozinho).
+
+**Metade reprovada** vira falha (vermelho fixo) e só sai quando **essa metade** passar num
+autoteste. Teste cancelado, interrompido ou sem leitura do sensor não muda o resultado anterior. A
+falha fica salva na NVS: depois de queda de energia ou watchdog ela volta, e é preciso refazer o
+teste. Ela só avisa, não bloqueia o automático. Como as 4 resistências de uma metade ligam juntas, o
+teste não identifica qual queimou, e uma só queimada pode passar (a metade ainda aquece, mais
+devagar).
 
 ### Parâmetros (`teste_estagio_unico.cpp`)
 
@@ -175,6 +184,7 @@ Os `PADRAO_*` só valem enquanto o valor não foi salvo pela página.
 | `cicloUnico`, `tempoCicUni` | bool, uint | Ciclo em andamento e o tempo dele (s) |
 | `ciclos` | uint | Ciclos concluídos |
 | `durUltCic`, `esgUltCic`, `minDesdeCic` | uint, bool, uint | Último ciclo: duração (s), se esgotou o tempo, minutos desde que terminou |
+| `falhaResBx`, `falhaResCi` | bool | Metade de baixo / de cima reprovada no autoteste |
 
 ## Página web e rotas HTTP
 

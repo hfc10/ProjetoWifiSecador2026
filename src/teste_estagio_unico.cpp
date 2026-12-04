@@ -1157,8 +1157,10 @@ void handleUpdateResultado() {
 //     de cima antes esquentaria o sensor da de baixo e mascararia o teste dela.
 // Enquanto roda, o automatico fica parado (um ciclo em andamento continua depois, de onde parou) e
 // a pagina nao mexe nas saidas. Um toque no TESTE cancela; qualquer sensor na emergencia encerra.
-// Resistencia reprovada vira FALHA (LED vermelho fixo) ate o proximo autoteste (so na RAM: um
-// reinicio apaga); sensor sem leitura ja e FALHA pelos alarmes normais.
+// Metade reprovada vira FALHA (LED vermelho fixo) e so sai quando ESSA metade passar num autoteste:
+// teste cancelado, interrompido ou sem leitura do sensor nao mexe no resultado anterior. Fica salva
+// na NVS (gravada so quando muda), entao volta depois de queda de energia ou watchdog. Nao bloqueia o
+// automatico: so avisa. Sensor sem leitura ja e FALHA pelos alarmes normais.
 #define AUTOTESTE_TEMPO_LED_MS 1500
 #define AUTOTESTE_TEMPO_VENTOINHA_MS 8000
 #define AUTOTESTE_SUBIDA_C 3.0f
@@ -1170,7 +1172,8 @@ int etapaAutoteste = AT_LEDS;
 unsigned long inicioEtapaAutotesteMs = 0;
 float temperaturaInicialAutoteste = NAN;   // do sensor de controle, ao ligar a metade
 bool autotesteComFalha = false;
-bool falhaResistencia[TOTAL_METADES] = { false, false };  // reprovada no ultimo autoteste
+bool falhaResistencia[TOTAL_METADES] = { false, false };  // reprovada no autoteste (NVS)
+const char* CHAVE_FALHA_RESISTENCIA[TOTAL_METADES] = { "falhaResBx", "falhaResCi" };
 // Tela do resultado: titulo, sensores, metade de baixo, metade de cima
 String resultadoAutoteste[4];
 bool mostrandoResultadoAutoteste = false;
@@ -1182,6 +1185,13 @@ const char* NOME_CURTO_SENSOR[4] = { "base", "meio inf", "meio sup", "topo" };  
 // "+4.2" / "-0.3"
 String comSinal(float valor) {
   return (valor >= 0 ? "+" : "") + String(valor, 1);
+}
+
+// Resultado de uma metade no autoteste: grava na NVS so quando muda.
+void definirFalhaResistencia(int i, bool falhou) {
+  if (falhaResistencia[i] == falhou) return;
+  falhaResistencia[i] = falhou;
+  preferencias.putBool(CHAVE_FALHA_RESISTENCIA[i], falhou);
 }
 
 void desligarSaidasAutoteste() {
@@ -1211,7 +1221,6 @@ void iniciarAutoteste() {
   posVentilando = false;
   mostrandoResultadoAutoteste = false;
   autotesteComFalha = false;
-  for (int i = 0; i < TOTAL_METADES; i++) falhaResistencia[i] = false;
   for (int k = 0; k < 4; k++) resultadoAutoteste[k] = "";
   Serial.println("Autoteste: iniciado");
   entrarEtapaAutoteste(AT_LEDS);
@@ -1280,17 +1289,23 @@ void executarAutoteste() {
       String &resultado = resultadoAutoteste[2 + i];
       bool terminou = false;
       if (isnan(temperaturaInicialAutoteste)) {
-        // sem o sensor de controle nao da pra saber se aqueceu (a metade nem liga)
+        // sem o sensor de controle nao da pra saber se aqueceu (a metade nem liga): nao testada,
+        // o resultado anterior dela continua
         resultado = String("Res.") + NOME_CURTO_METADE[i] + " sem sensor";
         autotesteComFalha = true;
         terminou = true;
       } else if (s.ok && s.temperatura - temperaturaInicialAutoteste >= AUTOTESTE_SUBIDA_C) {
         resultado = String("Res.") + NOME_CURTO_METADE[i] + " OK " + comSinal(s.temperatura - temperaturaInicialAutoteste) + "C";
+        definirFalhaResistencia(i, false);
         terminou = true;
       } else if (tempo >= AUTOTESTE_TEMPO_RESISTENCIA_MS) {
-        resultado = String("FALHA res.") + NOME_CURTO_METADE[i] + " " +
-                    (s.ok ? comSinal(s.temperatura - temperaturaInicialAutoteste) : String("s/leit"));
-        falhaResistencia[i] = true;
+        if (s.ok) {
+          resultado = String("FALHA res.") + NOME_CURTO_METADE[i] + " " + comSinal(s.temperatura - temperaturaInicialAutoteste);
+          definirFalhaResistencia(i, true);
+        } else {
+          // o sensor parou de ler no meio: nao da pra concluir, o resultado anterior continua
+          resultado = String("Res.") + NOME_CURTO_METADE[i] + " s/ leitura";
+        }
         autotesteComFalha = true;
         terminou = true;
       }
@@ -1894,6 +1909,9 @@ void setup() {
   cicloIncompleto = preferencias.getBool(CHAVE_CICLO_INCOMPLETO, false);
   segundosCiclo = cicloIncompleto ? preferencias.getUInt(CHAVE_TEMPO_CICLO, 0) : 0;
   ciclosRegeneracao = preferencias.getUInt("ciclos", 0);
+  for (int i = 0; i < TOTAL_METADES; i++) {
+    falhaResistencia[i] = preferencias.getBool(CHAVE_FALHA_RESISTENCIA[i], false);
+  }
   duracaoUltimoCicloS = preferencias.getUInt("durUltCic", 0);
   ultimoCicloEsgotou = preferencias.getBool("esgUltCic", false);
   minutosDesdeCicloBase = preferencias.getUInt("minDesdeCic", UINT32_MAX);

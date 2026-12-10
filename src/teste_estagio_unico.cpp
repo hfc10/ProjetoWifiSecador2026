@@ -6,16 +6,20 @@
  *
  * Uma coluna de silica so (sem divisoria), com 8 resistencias em 2 grupos de 4 ("metades", um TRIAC
  * cada) e 4 SHT40 por altura, de baixo pra cima: base (por onde sai o vapor na regeneracao), meio
- * inferior, meio superior e topo. Mais o BMP180 (ambiente) e o LM35 da placa.
+ * inferior, meio superior e topo. Mais o BMP180 (no tubo que vai pro transformador) e o LM35 da placa.
  *
  *  - Automatico: um ciclo so, as 2 metades ligando e desligando juntas.
- *      Liga:    qualquer um dos 4 sensores acima do limite de ligar.
- *      Desliga: base abaixo do limite de desligar e nenhum sensor ainda acima do limite de ligar; ou
+ *      Liga:    um dos 2 sensores do meio acima do limite de ligar (o topo fica fora: o ar de fora
+ *               entra direto nele e ele marca mais umidade que a silica).
+ *      Desliga: base abaixo do limite de desligar e nenhum sensor do meio ainda acima do limite de
+ *               ligar; ou
  *               o tempo maximo de ciclo. Depois do ciclo a ventoinha segue mais alguns minutos.
  *    Cada metade tem o seu controle de potencia (PWM lento) pelo sensor mais alto dela (metade de
  *    baixo = meio inferior, metade de cima = topo), pra segurar a temperatura alvo; a emergencia
  *    corta as duas se QUALQUER sensor passar do limite.
  *  - Manual: liga/desliga cada metade e as ventoinhas pela pagina e ajusta os limites.
+ *  - Pressao do tubo do transformador: por enquanto so mede e simula a trava por "transformador
+ *    puxando" (ver processarPressaoTubo); o controle ainda nao trava.
  *  - Watchdog (30 s), retomada do ciclo depois de queda de energia, display 20x4 com 3 telas (botao
  *    TELA, IO4), autoteste (botao TESTE, IO5), LEDs (amarelo = ciclo / manual, vermelho = falha /
  *    alerta), pagina web com graficos e atualizacao por OTA (/update).
@@ -86,7 +90,7 @@ const char* CHAVE_TEMPO_CICLO = "tempoCicUni";
 
 // Limites do controle automatico. Os valores em uso ficam nas variaveis abaixo: sao ajustaveis
 // pela pagina (modo manual) e salvos na NVS; os PADRAO_* valem so enquanto nada foi salvo.
-#define PADRAO_LIMITE_LIGAR_UMIDADE 50       // umidade em qualquer sensor que dispara o aquecimento
+#define PADRAO_LIMITE_LIGAR_UMIDADE 50       // umidade num sensor do meio que dispara o aquecimento
 #define PADRAO_LIMITE_DESLIGAR_UMIDADE 8     // umidade na base que confirma que secou
 #define PADRAO_TEMPERATURA_MAXIMA_MANUAL 50  // corte do manual: sensor de controle de cada metade
 
@@ -297,7 +301,7 @@ Sensor sensores[] = {
   {"Meio inferior", 1, TIPO_SHT40,  NAN, NAN, false},
   {"Meio superior", 2, TIPO_SHT40,  NAN, NAN, false},
   {"Topo",          4, TIPO_SHT40,  NAN, NAN, false},
-  {"Ambiente - BMP180",       6, TIPO_BMP180, NAN, NAN, false},
+  {"Tubo do transformador - BMP180", 6, TIPO_BMP180, NAN, NAN, false},  // ver processarPressaoTubo
   {"Placa Eletronica - LM35", 0, TIPO_LM35,   NAN, NAN, false},
 };
 const int TOTAL_SENSORES = sizeof(sensores) / sizeof(sensores[0]);
@@ -397,6 +401,9 @@ void lerSensor(Sensor &s) {
   s.ok = ok;
 }
 
+#define S_TUBO 4  // indice do BMP180 do tubo do transformador em sensores[]
+void processarPressaoTubo();
+
 // Le um sensor por vez, em rodizio, para nao travar o loop lendo todos de uma vez. Com alguma
 // metade aquecendo, uma leitura sim e outra nao vai pro sensor de controle dela (a cada ~4 s em vez
 // de ~12 s): e a temperatura que o controle de potencia e os cortes acompanham.
@@ -415,8 +422,201 @@ void atualizarProximoSensor() {
     }
   }
   lerSensor(sensores[indiceProximoSensor]);
+  if (indiceProximoSensor == S_TUBO) processarPressaoTubo();
   indiceProximoSensor = (indiceProximoSensor + 1) % TOTAL_SENSORES;
   if (indiceProximoSensor == 0) leituraInicialCompleta = true;
+}
+
+// ============================================================================
+// Pressao do tubo do transformador (BMP180) - ETAPA 1: so mede e simula a trava
+// ============================================================================
+// O BMP180 fica numa caixinha vedada sobre um furo no tubo que vai pro transformador, acima da
+// valvula. Quando o transformador PUXA ar, a pressao no tubo cai abaixo da do ambiente ate a valvula
+// abrir; regenerando nessa hora, o vapor quente iria pro transformador. A etapa 2 vai travar o
+// secador nesse caso; por enquanto nada aqui mexe no controle.
+// Sem sensor no ambiente, a referencia e a propria pressao do tubo: a media dos ultimos
+// MINUTOS_REFERENCIA_PRESSAO minutos (uma media por minuto). Ela acompanha a variacao do tempo
+// (horas), nao a puxada (minutos). Desvio = pressao agora - referencia.
+//  - "Travaria" (simulacao): desvio abaixo de -LIMITE_TRAVA_PRESSAO_PA em LEITURAS_PARA_TRAVAR
+//    leituras seguidas; "liberaria" depois de TEMPO_LIBERAR_TRAVA_MS com o desvio acima de
+//    -LIMITE/2. Enquanto travaria (ou com leitura abaixo do limite ainda sem confirmar) a
+//    referencia fica congelada: nao aprende a pressao da puxada.
+//  - A referencia vai pra NVS a cada INTERVALO_SALVAR_REFERENCIA_MS (nao enquanto travaria). Ao
+//    ligar, a 1a leitura e comparada com a salva:
+//      * a menos de TOLERANCIA_REFERENCIA_SALVA_PA: a salva ja vale (queda rapida de energia, OTA);
+//      * LIMITE_TRAVA_PRESSAO_PA ou mais ABAIXO: o transformador esta puxando - travaria na hora,
+//        com a salva congelada como referencia (sem isso a referencia nova aprenderia a pressao da
+//        puxada e, 1 h depois, liberaria com ele ainda puxando);
+//      * qualquer outra diferenca (acima, ou so um pouco abaixo): descarta e forma uma nova.
+//  - Seguranca pra nao travar pra sempre: travaria por mais de TEMPO_MAXIMO_TRAVA_MS libera, apaga a
+//    referencia (pode ser o tempo que mudou durante uma falta de energia longa) e forma outra.
+#define MINUTOS_REFERENCIA_PRESSAO 60
+#define LIMITE_TRAVA_PRESSAO_PA 500.0f
+#define LEITURAS_PARA_TRAVAR 2
+#define TEMPO_LIBERAR_TRAVA_MS (3UL * 60UL * 1000UL)
+#define TOLERANCIA_REFERENCIA_SALVA_PA 200.0f
+#define INTERVALO_SALVAR_REFERENCIA_MS (10UL * 60UL * 1000UL)
+#define TEMPO_MAXIMO_TRAVA_MS (12UL * 3600UL * 1000UL)
+
+float mediasMinutoPressao[MINUTOS_REFERENCIA_PRESSAO];
+int quantMediasPressao = 0;        // posicoes validas (enche de 0 em diante; depois e um anel)
+int posMediaPressao = 0;           // proxima posicao a gravar
+double somaMinutoPressao = 0;
+int leiturasMinutoPressao = 0;
+unsigned long inicioMinutoPressaoMs = 0;
+float referenciaPressao = NAN;     // provisoria ate ficar pronta
+bool referenciaPressaoPronta = false;
+float desvioPressao = NAN;         // NAN = sem leitura do tubo
+bool travariaPressao = false;
+int leiturasAbaixoPressao = 0;
+unsigned long acimaDesdeMsPressao = 0;
+uint32_t vezesTravariaPressao = 0; // desde que o ESP ligou
+float referenciaPressaoSalva = NAN;  // da NVS ("presRef"), lida no setup
+bool primeiraLeituraPressao = true;
+unsigned long ultimoSalvarReferenciaMs = 0;
+unsigned long inicioTravaPressaoMs = 0;
+uint32_t liberacoesPorTempoPressao = 0;  // travas soltas pelo TEMPO_MAXIMO_TRAVA_MS desde que ligou
+
+void recalcularReferenciaPressao() {
+  if (quantMediasPressao == 0) {
+    referenciaPressao = NAN;
+    return;
+  }
+  double soma = 0;
+  for (int k = 0; k < quantMediasPressao; k++) soma += mediasMinutoPressao[k];
+  referenciaPressao = soma / quantMediasPressao;
+  if (quantMediasPressao >= MINUTOS_REFERENCIA_PRESSAO) referenciaPressaoPronta = true;
+}
+
+// Preenche a lista dos 60 minutos com a referencia salva (ela passa a valer na hora).
+void usarReferenciaSalva() {
+  for (int k = 0; k < MINUTOS_REFERENCIA_PRESSAO; k++) mediasMinutoPressao[k] = referenciaPressaoSalva;
+  quantMediasPressao = MINUTOS_REFERENCIA_PRESSAO;
+  posMediaPressao = 0;
+  recalcularReferenciaPressao();
+}
+
+// Comeca a formar uma referencia do zero (leva MINUTOS_REFERENCIA_PRESSAO).
+void descartarReferenciaPressao() {
+  quantMediasPressao = 0;
+  posMediaPressao = 0;
+  referenciaPressao = NAN;
+  referenciaPressaoPronta = false;
+  somaMinutoPressao = 0;
+  leiturasMinutoPressao = 0;
+  inicioMinutoPressaoMs = millis();
+  leiturasAbaixoPressao = 0;
+}
+
+void iniciarTravaPressao(const char *motivo) {
+  travariaPressao = true;
+  inicioTravaPressaoMs = millis();
+  acimaDesdeMsPressao = 0;
+  vezesTravariaPressao++;
+  Serial.printf("Pressao do tubo: TRAVARIA (%s, desvio %.0f Pa) - simulacao, nada desligado\n", motivo, desvioPressao);
+}
+
+void adicionarMediaMinutoPressao(float media) {
+  mediasMinutoPressao[posMediaPressao] = media;
+  posMediaPressao = (posMediaPressao + 1) % MINUTOS_REFERENCIA_PRESSAO;
+  if (quantMediasPressao < MINUTOS_REFERENCIA_PRESSAO) quantMediasPressao++;
+  recalcularReferenciaPressao();
+}
+
+// Chamada a cada leitura do BMP180 do tubo (rodizio dos sensores: ~12 s, ~24 s aquecendo).
+void processarPressaoTubo() {
+  const Sensor &tubo = sensores[S_TUBO];
+  unsigned long agora = millis();
+  if (!tubo.ok) {
+    desvioPressao = NAN;
+    leiturasAbaixoPressao = 0;
+    return;
+  }
+  float pressao = tubo.umidadeOuPressao;
+
+  // 1a leitura depois de ligar: compara com a referencia salva (ver o comentario do inicio da secao)
+  bool travarAoReligar = false;
+  if (primeiraLeituraPressao) {
+    primeiraLeituraPressao = false;
+    inicioMinutoPressaoMs = agora;
+    float diferenca = isnan(referenciaPressaoSalva) ? NAN : pressao - referenciaPressaoSalva;
+    if (!isnan(diferenca) && fabsf(diferenca) < TOLERANCIA_REFERENCIA_SALVA_PA) {
+      usarReferenciaSalva();
+      Serial.printf("Pressao do tubo: referencia salva aproveitada (%.0f Pa)\n", referenciaPressao);
+    } else if (!isnan(diferenca) && diferenca <= -LIMITE_TRAVA_PRESSAO_PA) {
+      usarReferenciaSalva();
+      travarAoReligar = true;
+    } else {
+      Serial.printf("Pressao do tubo: formando referencia nova (%d min)\n", MINUTOS_REFERENCIA_PRESSAO);
+    }
+  }
+
+  desvioPressao = isnan(referenciaPressao) ? NAN : pressao - referenciaPressao;
+  if (travarAoReligar) iniciarTravaPressao("religou com a pressao bem abaixo da salva");
+
+  // Seguranca: trava longa demais libera e forma uma referencia nova
+  if (travariaPressao && agora - inicioTravaPressaoMs >= TEMPO_MAXIMO_TRAVA_MS) {
+    travariaPressao = false;
+    liberacoesPorTempoPressao++;
+    descartarReferenciaPressao();
+    preferencias.remove("presRef");  // a salva tambem pode estar errada
+    desvioPressao = NAN;
+    Serial.println("Pressao do tubo: travaria ha mais de 12 h - liberada, formando referencia nova (simulacao)");
+  }
+
+  // Simulacao da trava (so com a referencia pronta)
+  if (referenciaPressaoPronta) {
+    if (desvioPressao < -LIMITE_TRAVA_PRESSAO_PA) leiturasAbaixoPressao++;
+    else leiturasAbaixoPressao = 0;
+    if (!travariaPressao && leiturasAbaixoPressao >= LEITURAS_PARA_TRAVAR) {
+      iniciarTravaPressao("transformador puxando");
+    } else if (travariaPressao) {
+      if (desvioPressao > -LIMITE_TRAVA_PRESSAO_PA / 2) {
+        if (acimaDesdeMsPressao == 0) acimaDesdeMsPressao = agora;
+        else if (agora - acimaDesdeMsPressao >= TEMPO_LIBERAR_TRAVA_MS) {
+          travariaPressao = false;
+          Serial.printf("Pressao do tubo: liberaria (desvio %.0f Pa) - simulacao\n", desvioPressao);
+        }
+      } else {
+        acimaDesdeMsPressao = 0;
+      }
+    }
+  }
+
+  // Media do minuto -> referencia (congelada enquanto travaria)
+  if (!travariaPressao && leiturasAbaixoPressao == 0) {
+    somaMinutoPressao += pressao;
+    leiturasMinutoPressao++;
+  }
+  if (agora - inicioMinutoPressaoMs >= 60000UL) {
+    inicioMinutoPressaoMs = agora;
+    if (leiturasMinutoPressao > 0) adicionarMediaMinutoPressao(somaMinutoPressao / leiturasMinutoPressao);
+    somaMinutoPressao = 0;
+    leiturasMinutoPressao = 0;
+  }
+
+  if (referenciaPressaoPronta && !travariaPressao &&
+      agora - ultimoSalvarReferenciaMs >= INTERVALO_SALVAR_REFERENCIA_MS) {
+    ultimoSalvarReferenciaMs = agora;
+    preferencias.putFloat("presRef", referenciaPressao);
+  }
+}
+
+// "tubo" do /dados (NAN vira null)
+int escreverTuboJson(char *destino, size_t tamanho) {
+  char pressao[16], referencia[16], desvio[16];
+  const Sensor &tubo = sensores[S_TUBO];
+  if (tubo.ok) snprintf(pressao, sizeof(pressao), "%.0f", tubo.umidadeOuPressao); else strcpy(pressao, "null");
+  if (!isnan(referenciaPressao)) snprintf(referencia, sizeof(referencia), "%.0f", referenciaPressao); else strcpy(referencia, "null");
+  if (!isnan(desvioPressao)) snprintf(desvio, sizeof(desvio), "%.0f", desvioPressao); else strcpy(desvio, "null");
+  return snprintf(destino, tamanho,
+    "\"tubo\":{\"pressaoPa\":%s,\"referenciaPa\":%s,\"desvioPa\":%s,\"referenciaPronta\":%s,"
+    "\"minutosReferencia\":%d,\"minutosNecessarios\":%d,\"travaria\":%s,\"vezesTravaria\":%lu,\"limitePa\":%.0f,"
+    "\"travaDesdeSeg\":%lu,\"travaMaximaSeg\":%lu,\"liberacoesPorTempo\":%lu},",
+    pressao, referencia, desvio, referenciaPressaoPronta ? "true" : "false", quantMediasPressao,
+    MINUTOS_REFERENCIA_PRESSAO, travariaPressao ? "true" : "false", (unsigned long)vezesTravariaPressao,
+    LIMITE_TRAVA_PRESSAO_PA, travariaPressao ? (millis() - inicioTravaPressaoMs) / 1000UL : 0UL,
+    TEMPO_MAXIMO_TRAVA_MS / 1000UL, (unsigned long)liberacoesPorTempoPressao);
 }
 
 // ============================================================================
@@ -431,6 +631,8 @@ void atualizarProximoSensor() {
 float histTemperatura[TOTAL_SENSORES][HIST_TAMANHO];
 float histUmidadePressao[TOTAL_SENSORES][HIST_TAMANHO];
 int histQuantidade[TOTAL_SENSORES] = {0};
+float histDesvio[HIST_TAMANHO];  // desvio da pressao do tubo (Pa); NAN = sem leitura/referencia
+int histQuantDesvio = 0;
 
 // Guarda um ponto no historico do sensor; quando enche, descarta o mais antigo.
 void registrarPontoHistorico(int idx, float temperatura, float umidadeOuPressao) {
@@ -454,6 +656,11 @@ void registrarHistoricoSensores() {
       registrarPontoHistorico(i, sensores[i].temperatura, sensores[i].umidadeOuPressao);
     }
   }
+  if (histQuantDesvio == HIST_TAMANHO) {
+    memmove(histDesvio, histDesvio + 1, (HIST_TAMANHO - 1) * sizeof(float));
+    histQuantDesvio--;
+  }
+  histDesvio[histQuantDesvio++] = desvioPressao;
 }
 
 // ============================================================================
@@ -490,10 +697,12 @@ void definirLeito(bool valor) {
   for (int i = 0; i < TOTAL_METADES; i++) definirMetade(i, valor);
 }
 
-// Algum dos 4 SHT40 (com leitura valida) acima do limite de ligar.
-bool algumSensorUmido() {
-  const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
-  for (int k = 0; k < 4; k++) {
+// Algum dos 2 SHT40 do meio (com leitura valida) acima do limite de ligar. O topo fica fora: o ar
+// de fora entra direto nele, e ele marca mais umidade que a silica (ligaria sem precisar). A base
+// tambem: ela decide o fim do ciclo.
+bool meioUmido() {
+  const int IDX[] = { S_MEIO_INFERIOR, S_MEIO_SUPERIOR };
+  for (int k = 0; k < 2; k++) {
     const Sensor &s = sensores[IDX[k]];
     if (s.ok && s.umidadeOuPressao > limiteLigarUmidade) return true;
   }
@@ -513,11 +722,11 @@ float temperaturaMaximaLeito() {
 }
 
 // Ciclo concluido: base de baixo (saida do vapor, a ultima a secar com o ar descendo) abaixo do
-// limite de desligar, e nenhum outro sensor ainda acima do limite de ligar (ex.: ciclo que comecou
-// pelo topo umido com a base ja seca nao termina na hora, so quando o topo tambem secar).
+// limite de desligar, e nenhum sensor do meio ainda acima do limite de ligar (ex.: ciclo que comecou
+// pelo meio umido com a base ja seca nao termina na hora, so quando o meio tambem secar).
 bool leitoSeco() {
   const Sensor &base = sensores[S_BASE];
-  return base.ok && base.umidadeOuPressao < limiteDesligarUmidade && !algumSensorUmido();
+  return base.ok && base.umidadeOuPressao < limiteDesligarUmidade && !meioUmido();
 }
 
 // Grava o ciclo em andamento (marca + tempo) na NVS.
@@ -608,12 +817,12 @@ void atualizarPotencia(int i, float dtSeg) {
 
 // Controle automatico: um ciclo so, as 2 metades (8 resistencias) sempre juntas.
 //  - Liga: primeiro um ciclo incompleto (o ESP reiniciou no meio dele - fica salvo na NVS). Senao,
-//    qualquer um dos 4 sensores acima do limite de ligar. Com a silica toda junta, aquecer so uma
+//    um dos 2 sensores do meio acima do limite de ligar. Com a silica toda junta, aquecer so uma
 //    metade so muda a agua de lugar (a metade fria reabsorve o vapor da quente): por isso juntas.
 //  - No meio, cada metade e dosada pelo topo dela pra segurar a temperatura alvo (atualizarPotencia).
 //    Temperatura nao encerra o ciclo: acima do alvo a potencia so cai, e acima da emergencia vai a
 //    zero ate esfriar.
-//  - Desliga: leitoSeco() (base de baixo seca e nenhum sensor acima do limite de ligar) = ciclo
+//  - Desliga: leitoSeco() (base de baixo seca e nenhum sensor do meio acima do limite de ligar) = ciclo
 //    concluido; ou TEMPO_MAXIMO_CICLO_S = encerrado sem concluir (so religa depois que nenhum sensor
 //    estiver acima do limite de ligar).
 //  - A ventoinha liga enquanto estiver aquecendo ou com ciclo incompleto, e continua mais
@@ -631,8 +840,8 @@ void controlarCiclo() {
     return;
   }
 
-  // Trava do tempo maximo: solta quando nenhum sensor estiver mais acima do limite de ligar
-  if (travaTempoMaximo && !algumSensorUmido()) travaTempoMaximo = false;
+  // Trava do tempo maximo: solta quando nenhum sensor do meio estiver mais acima do limite de ligar
+  if (travaTempoMaximo && !meioUmido()) travaTempoMaximo = false;
 
   if (leitoAquecendo()) {
     // 1) Desligamento (concluido ou tempo maximo)
@@ -658,7 +867,7 @@ void controlarCiclo() {
     //    (ver leituraInicialCompleta)
     if (cicloIncompleto && leitoSeco()) encerrarCiclo();  // reboot quase no fim: nada a retomar
     bool retomar = cicloIncompleto;
-    bool novo = !cicloIncompleto && !travaTempoMaximo && algumSensorUmido();
+    bool novo = !cicloIncompleto && !travaTempoMaximo && meioUmido();
     if (retomar || novo) {
       definirLeito(true);
       // Ciclo retomado continua contando o tempo de antes; ciclo novo comeca do zero.
@@ -763,7 +972,7 @@ const char* nomeTipoSensor(const Sensor &s) {
 // Sensor sem leitura valida vai com 0, pois NaN nao e JSON valido.
 void handleDados() {
   MARCAR(ETAPA_DADOS);
-  char json[2048];
+  static char json[3072];  // static: fora da pilha do loop (o JSON passa de 2 KB)
   int pos = 0;
 
   pos += snprintf(json + pos, sizeof(json) - pos,
@@ -817,6 +1026,9 @@ void handleDados() {
     "\"referencias\":{\"tempCorte\":%.1f,\"tempReliga\":%.1f,\"ciclosMaximos\":%d,\"tempoMaximoCicloSeg\":%lu},",
     TEMPERATURA_EMERGENCIA, temperaturaAlvo, CICLOS_MAXIMOS_SILICA, (unsigned long)TEMPO_MAXIMO_CICLO_S);
 
+  // Pressao do tubo do transformador (etapa 1: "travaria" e so simulacao)
+  pos += escreverTuboJson(json + pos, sizeof(json) - pos);
+
   pos += snprintf(json + pos, sizeof(json) - pos,
     "\"ip\":\"%s\",\"rssi\":%d,\"uptime\":%lu,\"reinicio\":\"%s\",\"etapaReinicio\":\"%s\",\"compilado\":\"%s %s\"}",
     WiFi.localIP().toString().c_str(), WiFi.RSSI(), millis() / 1000, motivoReinicio, etapaWatchdog,
@@ -865,6 +1077,12 @@ void handleHistorico() {
     }
     escreverHistorico("]}");
   }
+  // desvio da pressao do tubo, um ponto a cada intervaloSeg (mais antigo primeiro); null = sem referencia
+  escreverHistorico("],\"desvioTubo\":[");
+  for (int i = 0; i < histQuantDesvio; i++) {
+    if (isnan(histDesvio[i])) escreverHistorico("%snull", (i > 0 ? "," : ""));
+    else escreverHistorico("%s%.0f", (i > 0 ? "," : ""), histDesvio[i]);
+  }
   escreverHistorico("]}");
 
   if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
@@ -891,6 +1109,11 @@ void handleExportarCSV() {
         sensores[idx].nome, nomeTipoSensor(sensores[idx]), segAtras,
         histTemperatura[idx][i], histUmidadePressao[idx][i]);
     }
+  }
+  for (int i = 0; i < histQuantDesvio; i++) {
+    if (isnan(histDesvio[i])) continue;
+    unsigned long segAtras = (unsigned long)(histQuantDesvio - 1 - i) * (HIST_INTERVALO_MS / 1000);
+    escreverHistorico("Desvio do tubo;Pa;%lu;;%.0f\n", segAtras, histDesvio[i]);
   }
   if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
   enviarPedaco("", 0);  // fim da resposta em pedacos
@@ -1351,7 +1574,7 @@ String textoAlertaRede() {
 //     (rodape) alterna a cada INTERVALO_RODAPE_MS entre a rede e os ciclos feitos, e com alarme
 //     ativo alterna so entre os alarmes.
 //  2. Sensores: a coluna de cima pra baixo - temperatura, umidade relativa e absoluta (g/m3).
-//  3. Sistema: ciclos, limites, rede, tempo ligado e temperatura da placa.
+//  3. Sistema: ciclos, pressao do tubo do transformador, rede, tempo ligado e temperatura da placa.
 // O autoteste tem tela propria enquanto roda, e o resultado fica ate tocar TELA.
 #define INTERVALO_RODAPE_MS 3000
 #define TEMPO_VOLTAR_TELA_MS 60000UL
@@ -1547,16 +1770,16 @@ void telaSituacao(String l[4]) {
            (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
   } else {
     l[0] = "AUTOMATICO   Repouso";
-    // sensor mais umido x limite de ligar: quanto falta pra regenerar
+    // sensor do meio mais umido x limite de ligar: quanto falta pra regenerar
     float maior = NAN;
-    const int IDX[] = { S_BASE, S_MEIO_INFERIOR, S_MEIO_SUPERIOR, S_TOPO };
-    for (int k = 0; k < 4; k++) {
+    const int IDX[] = { S_MEIO_INFERIOR, S_MEIO_SUPERIOR };
+    for (int k = 0; k < 2; k++) {
       const Sensor &s = sensores[IDX[k]];
       if (s.ok && (isnan(maior) || s.umidadeOuPressao > maior)) maior = s.umidadeOuPressao;
     }
     if (!leituraInicialCompleta) l[1] = "Lendo sensores...";
-    else if (isnan(maior)) l[1] = "Umid --";
-    else l[1] = "Umid " + String((int)lroundf(maior)) + "% liga a " + String((int)lroundf(limiteLigarUmidade)) + "%";
+    else if (isnan(maior)) l[1] = "Meio --";
+    else l[1] = "Meio " + String((int)lroundf(maior)) + "% liga a " + String((int)lroundf(limiteLigarUmidade)) + "%";
     if (duracaoUltimoCicloS == 0) l[2] = "Nenhum ciclo ainda";
     else l[2] = "Ultimo " + duracaoHM(duracaoUltimoCicloS) + " ha " + haQuanto(minutosDesdeUltimoCiclo());  // "Ultimo 1h52 ha 25min"
   }
@@ -1598,12 +1821,22 @@ void telaSensores(String l[4]) {
   }
 }
 
+// Linha do tubo do transformador: "Tubo -12 Pa        ok", "Tubo -520 Pa TRAVARIA" (simulacao)
+// ou, formando a referencia, "Tubo ref 12/60 min".
+String textoTubo() {
+  if (!sensores[S_TUBO].ok) return "Tubo: sem leitura";
+  if (!referenciaPressaoPronta) {
+    return "Tubo ref " + String(quantMediasPressao) + "/" + String(MINUTOS_REFERENCIA_PRESSAO) + " min";
+  }
+  String desvio = (desvioPressao >= 0 ? "+" : "") + String((int)lroundf(desvioPressao)) + " Pa";
+  return alinhar("Tubo " + desvio, travariaPressao ? "TRAVARIA" : "ok");
+}
+
 // Tela 3: sistema
 void telaSistema(String l[4]) {
   String ultimo = duracaoUltimoCicloS ? duracaoHM(duracaoUltimoCicloS) : String("--");
   l[0] = alinhar("Ciclos " + String(ciclosRegeneracao), "ult " + ultimo);
-  l[1] = "Liga " + String((int)lroundf(limiteLigarUmidade)) + "%  Desl " +
-         String((int)lroundf(limiteDesligarUmidade)) + "%";
+  l[1] = textoTubo();  // os limites de ligar/desligar ja aparecem na tela 1
   if (alertaRede()) {
     l[2] = textoAlertaRede();
   } else {
@@ -1912,6 +2145,7 @@ void setup() {
   for (int i = 0; i < TOTAL_METADES; i++) {
     falhaResistencia[i] = preferencias.getBool(CHAVE_FALHA_RESISTENCIA[i], false);
   }
+  referenciaPressaoSalva = preferencias.getFloat("presRef", NAN);
   duracaoUltimoCicloS = preferencias.getUInt("durUltCic", 0);
   ultimoCicloEsgotou = preferencias.getBool("esgUltCic", false);
   minutosDesdeCicloBase = preferencias.getUInt("minDesdeCic", UINT32_MAX);

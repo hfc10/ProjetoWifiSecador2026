@@ -18,8 +18,8 @@
  *    baixo = meio inferior, metade de cima = topo), pra segurar a temperatura alvo; a emergencia
  *    corta as duas se QUALQUER sensor passar do limite.
  *  - Manual: liga/desliga cada metade e as ventoinhas pela pagina e ajusta os limites.
- *  - Pressao do tubo do transformador: por enquanto so mede e simula a trava por "transformador
- *    puxando" (ver processarPressaoTubo); o controle ainda nao trava.
+ *  - Trava por pressao: no automatico, com o transformador puxando ar pelo tubo (BMP180 no tubo), a
+ *    regeneracao para e o ciclo fica pendente (ver processarPressaoTubo e bloqueioPressao).
  *  - Watchdog (30 s), retomada do ciclo depois de queda de energia, display 20x4 com 3 telas (botao
  *    TELA, IO4), autoteste (botao TESTE, IO5), LEDs (amarelo = ciclo / manual, vermelho = falha /
  *    alerta), pagina web com graficos e atualizacao por OTA (/update).
@@ -428,28 +428,37 @@ void atualizarProximoSensor() {
 }
 
 // ============================================================================
-// Pressao do tubo do transformador (BMP180) - ETAPA 1: so mede e simula a trava
+// Pressao do tubo do transformador (BMP180) e a trava do automatico
 // ============================================================================
 // O BMP180 fica numa caixinha vedada sobre um furo no tubo que vai pro transformador, acima da
 // valvula. Quando o transformador PUXA ar, a pressao no tubo cai abaixo da do ambiente ate a valvula
-// abrir; regenerando nessa hora, o vapor quente iria pro transformador. A etapa 2 vai travar o
-// secador nesse caso; por enquanto nada aqui mexe no controle.
+// abrir; regenerando nessa hora, o vapor quente iria pro transformador. Por isso, no AUTOMATICO, a
+// regeneracao fica travada enquanto ele puxa (ver bloqueioPressao e controlarCiclo): resistencias e
+// ventoinha desligadas e o ciclo pendente, retomado quando liberar. No manual a trava nao atua (so
+// aviso); o autoteste respeita (ver executarAutoteste).
+//
+// >>> VALORES PRA AJUSTAR DEPOIS DE MEDIR (aqui e no secador_rede_propria.cpp): <<<
+//     LIMITE_TRAVA_PRESSAO_PA (trava abaixo de -limite; libera acima de -limite/2),
+//     LEITURAS_PARA_TRAVAR, TEMPO_LIBERAR_TRAVA_MS, MINUTOS_REFERENCIA_PRESSAO,
+//     TOLERANCIA_REFERENCIA_SALVA_PA e TEMPO_MAXIMO_TRAVA_MS, logo abaixo.
 // Sem sensor no ambiente, a referencia e a propria pressao do tubo: a media dos ultimos
 // MINUTOS_REFERENCIA_PRESSAO minutos (uma media por minuto). Ela acompanha a variacao do tempo
 // (horas), nao a puxada (minutos). Desvio = pressao agora - referencia.
-//  - "Travaria" (simulacao): desvio abaixo de -LIMITE_TRAVA_PRESSAO_PA em LEITURAS_PARA_TRAVAR
-//    leituras seguidas; "liberaria" depois de TEMPO_LIBERAR_TRAVA_MS com o desvio acima de
-//    -LIMITE/2. Enquanto travaria (ou com leitura abaixo do limite ainda sem confirmar) a
-//    referencia fica congelada: nao aprende a pressao da puxada.
+//  - Trava: desvio abaixo de -LIMITE_TRAVA_PRESSAO_PA em LEITURAS_PARA_TRAVAR leituras seguidas;
+//    libera depois de TEMPO_LIBERAR_TRAVA_MS com o desvio acima de -LIMITE/2. Enquanto travado (ou
+//    com leitura abaixo do limite ainda sem confirmar) a referencia fica congelada: nao aprende a
+//    pressao da puxada. (No codigo, "travariaPressao" = transformador puxando, em qualquer modo.)
+//  - Sem referencia pronta (1a hora) ou sem leitura do tubo, o automatico tambem nao regenera.
 //  - A referencia vai pra NVS a cada INTERVALO_SALVAR_REFERENCIA_MS (nao enquanto travaria). Ao
 //    ligar, a 1a leitura e comparada com a salva:
 //      * a menos de TOLERANCIA_REFERENCIA_SALVA_PA: a salva ja vale (queda rapida de energia, OTA);
-//      * LIMITE_TRAVA_PRESSAO_PA ou mais ABAIXO: o transformador esta puxando - travaria na hora,
+//      * LIMITE_TRAVA_PRESSAO_PA ou mais ABAIXO: o transformador esta puxando - trava na hora,
 //        com a salva congelada como referencia (sem isso a referencia nova aprenderia a pressao da
 //        puxada e, 1 h depois, liberaria com ele ainda puxando);
 //      * qualquer outra diferenca (acima, ou so um pouco abaixo): descarta e forma uma nova.
-//  - Seguranca pra nao travar pra sempre: travaria por mais de TEMPO_MAXIMO_TRAVA_MS libera, apaga a
-//    referencia (pode ser o tempo que mudou durante uma falta de energia longa) e forma outra.
+//  - Seguranca pra nao travar pra sempre: travado por mais de TEMPO_MAXIMO_TRAVA_MS libera, apaga a
+//    referencia (pode ser o tempo que mudou durante uma falta de energia longa), forma outra (a
+//    regeneracao segue bloqueada nessa 1 h) e deixa um ALERTA ate alguem ver a tela de alarmes.
 #define MINUTOS_REFERENCIA_PRESSAO 60
 #define LIMITE_TRAVA_PRESSAO_PA 500.0f
 #define LEITURAS_PARA_TRAVAR 2
@@ -476,6 +485,7 @@ bool primeiraLeituraPressao = true;
 unsigned long ultimoSalvarReferenciaMs = 0;
 unsigned long inicioTravaPressaoMs = 0;
 uint32_t liberacoesPorTempoPressao = 0;  // travas soltas pelo TEMPO_MAXIMO_TRAVA_MS desde que ligou
+bool alertaTravaLonga = false;   // ALERTA ate passar pela tela de alarmes com o botao TELA
 
 void recalcularReferenciaPressao() {
   if (quantMediasPressao == 0) {
@@ -513,7 +523,7 @@ void iniciarTravaPressao(const char *motivo) {
   inicioTravaPressaoMs = millis();
   acimaDesdeMsPressao = 0;
   vezesTravariaPressao++;
-  Serial.printf("Pressao do tubo: TRAVARIA (%s, desvio %.0f Pa) - simulacao, nada desligado\n", motivo, desvioPressao);
+  Serial.printf("Pressao do tubo: TRAVADO (%s, desvio %.0f Pa)\n", motivo, desvioPressao);
 }
 
 void adicionarMediaMinutoPressao(float media) {
@@ -561,10 +571,11 @@ void processarPressaoTubo() {
     descartarReferenciaPressao();
     preferencias.remove("presRef");  // a salva tambem pode estar errada
     desvioPressao = NAN;
-    Serial.println("Pressao do tubo: travaria ha mais de 12 h - liberada, formando referencia nova (simulacao)");
+    alertaTravaLonga = true;
+    Serial.println("Pressao do tubo: travado ha mais de 12 h - liberado, formando referencia nova");
   }
 
-  // Simulacao da trava (so com a referencia pronta)
+  // Trava (so com a referencia pronta)
   if (referenciaPressaoPronta) {
     if (desvioPressao < -LIMITE_TRAVA_PRESSAO_PA) leiturasAbaixoPressao++;
     else leiturasAbaixoPressao = 0;
@@ -575,7 +586,7 @@ void processarPressaoTubo() {
         if (acimaDesdeMsPressao == 0) acimaDesdeMsPressao = agora;
         else if (agora - acimaDesdeMsPressao >= TEMPO_LIBERAR_TRAVA_MS) {
           travariaPressao = false;
-          Serial.printf("Pressao do tubo: liberaria (desvio %.0f Pa) - simulacao\n", desvioPressao);
+          Serial.printf("Pressao do tubo: liberado (desvio %.0f Pa)\n", desvioPressao);
         }
       } else {
         acimaDesdeMsPressao = 0;
@@ -583,7 +594,7 @@ void processarPressaoTubo() {
     }
   }
 
-  // Media do minuto -> referencia (congelada enquanto travaria)
+  // Media do minuto -> referencia (congelada enquanto travado)
   if (!travariaPressao && leiturasAbaixoPressao == 0) {
     somaMinutoPressao += pressao;
     leiturasMinutoPressao++;
@@ -602,6 +613,20 @@ void processarPressaoTubo() {
   }
 }
 
+// O automatico pode regenerar? Nao com o transformador puxando, sem leitura do tubo ou com a
+// referencia ainda se formando (1a hora sem referencia salva, ou depois da seguranca de 12 h).
+bool bloqueioPressao() {
+  return travariaPressao || !sensores[S_TUBO].ok || !referenciaPressaoPronta;
+}
+
+// Motivo curto do bloqueio (display); "" = nao bloqueia
+const char* motivoBloqueioPressao() {
+  if (!sensores[S_TUBO].ok) return "sem sensor";
+  if (travariaPressao) return "tubo puxa";
+  if (!referenciaPressaoPronta) return "ref.tubo";
+  return "";
+}
+
 // "tubo" do /dados (NAN vira null)
 int escreverTuboJson(char *destino, size_t tamanho) {
   char pressao[16], referencia[16], desvio[16];
@@ -612,11 +637,12 @@ int escreverTuboJson(char *destino, size_t tamanho) {
   return snprintf(destino, tamanho,
     "\"tubo\":{\"pressaoPa\":%s,\"referenciaPa\":%s,\"desvioPa\":%s,\"referenciaPronta\":%s,"
     "\"minutosReferencia\":%d,\"minutosNecessarios\":%d,\"travaria\":%s,\"vezesTravaria\":%lu,\"limitePa\":%.0f,"
-    "\"travaDesdeSeg\":%lu,\"travaMaximaSeg\":%lu,\"liberacoesPorTempo\":%lu},",
+    "\"travaDesdeSeg\":%lu,\"travaMaximaSeg\":%lu,\"liberacoesPorTempo\":%lu,\"bloqueiaRegeneracao\":%s},",
     pressao, referencia, desvio, referenciaPressaoPronta ? "true" : "false", quantMediasPressao,
     MINUTOS_REFERENCIA_PRESSAO, travariaPressao ? "true" : "false", (unsigned long)vezesTravariaPressao,
     LIMITE_TRAVA_PRESSAO_PA, travariaPressao ? (millis() - inicioTravaPressaoMs) / 1000UL : 0UL,
-    TEMPO_MAXIMO_TRAVA_MS / 1000UL, (unsigned long)liberacoesPorTempoPressao);
+    TEMPO_MAXIMO_TRAVA_MS / 1000UL, (unsigned long)liberacoesPorTempoPressao,
+    (!modoManual && bloqueioPressao()) ? "true" : "false");
 }
 
 // ============================================================================
@@ -827,6 +853,10 @@ void atualizarPotencia(int i, float dtSeg) {
 //    estiver acima do limite de ligar).
 //  - A ventoinha liga enquanto estiver aquecendo ou com ciclo incompleto, e continua mais
 //    TEMPO_POS_VENTILACAO_MS depois que o ciclo termina.
+//  - Trava por pressao (bloqueioPressao): transformador puxando ar, tubo sem leitura ou referencia
+//    ainda se formando. Desliga resistencias e ventoinha (inclusive na pos-ventilacao, cujo tempo
+//    continua correndo), o ciclo fica pendente (o tempo dele nao corre) e nenhum ciclo comeca; ao
+//    liberar, o ciclo pendente e retomado.
 // So considera sensores com leitura valida (ok): sensor ausente nunca liga nada.
 // No modo manual so roda o corte do manual; cada metade liga pelo seu botao.
 void controlarCiclo() {
@@ -842,6 +872,10 @@ void controlarCiclo() {
 
   // Trava do tempo maximo: solta quando nenhum sensor do meio estiver mais acima do limite de ligar
   if (travaTempoMaximo && !meioUmido()) travaTempoMaximo = false;
+
+  // Trava por pressao: para de aquecer na hora; cicloIncompleto continua true (ciclo pendente)
+  bool travadoPressao = bloqueioPressao();
+  if (travadoPressao && leitoAquecendo()) definirLeito(false);
 
   if (leitoAquecendo()) {
     // 1) Desligamento (concluido ou tempo maximo)
@@ -862,9 +896,9 @@ void controlarCiclo() {
         travaTempoMaximo = true;
       }
     }
-  } else if (leituraInicialCompleta) {
+  } else if (leituraInicialCompleta && !travadoPressao) {
     // 2) Partida, so depois que todos os sensores ja foram lidos desde que o ESP ligou
-    //    (ver leituraInicialCompleta)
+    //    (ver leituraInicialCompleta) e sem trava por pressao
     if (cicloIncompleto && leitoSeco()) encerrarCiclo();  // reboot quase no fim: nada a retomar
     bool retomar = cicloIncompleto;
     bool novo = !cicloIncompleto && !travaTempoMaximo && meioUmido();
@@ -896,7 +930,7 @@ void controlarCiclo() {
   if (posVentilando && (agora - inicioPosVentilacaoMs >= TEMPO_POS_VENTILACAO_MS || leitoAquecendo())) {
     posVentilando = false;
   }
-  ventoinhaLigada = leitoAquecendo() || cicloIncompleto || posVentilando;
+  ventoinhaLigada = !travadoPressao && (leitoAquecendo() || cicloIncompleto || posVentilando);
 }
 
 // ============================================================================
@@ -1026,7 +1060,7 @@ void handleDados() {
     "\"referencias\":{\"tempCorte\":%.1f,\"tempReliga\":%.1f,\"ciclosMaximos\":%d,\"tempoMaximoCicloSeg\":%lu},",
     TEMPERATURA_EMERGENCIA, temperaturaAlvo, CICLOS_MAXIMOS_SILICA, (unsigned long)TEMPO_MAXIMO_CICLO_S);
 
-  // Pressao do tubo do transformador (etapa 1: "travaria" e so simulacao)
+  // Pressao do tubo do transformador e a trava do automatico
   pos += escreverTuboJson(json + pos, sizeof(json) - pos);
 
   pos += snprintf(json + pos, sizeof(json) - pos,
@@ -1380,6 +1414,10 @@ void handleUpdateResultado() {
 //     de cima antes esquentaria o sensor da de baixo e mascararia o teste dela.
 // Enquanto roda, o automatico fica parado (um ciclo em andamento continua depois, de onde parou) e
 // a pagina nao mexe nas saidas. Um toque no TESTE cancela; qualquer sensor na emergencia encerra.
+// Respeita a pressao do tubo: com o transformador puxando ar ("travaria", ver processarPressaoTubo)
+// nao comeca, e se a puxada comecar no meio ele para (aquecer ou ventilar nessa hora mandaria vapor
+// pro transformador). Com a referencia ainda se formando (1a hora) ele funciona normal, pra dar pra
+// testar na instalacao.
 // Metade reprovada vira FALHA (LED vermelho fixo) e so sai quando ESSA metade passar num autoteste:
 // teste cancelado, interrompido ou sem leitura do sensor nao mexe no resultado anterior. Fica salva
 // na NVS (gravada so quando muda), entao volta depois de queda de energia ou watchdog. Nao bloqueia o
@@ -1439,7 +1477,25 @@ void entrarEtapaAutoteste(int etapa) {
   }
 }
 
+// Texto curto do desvio do tubo pro display: "Tubo -530 Pa"
+String textoDesvioTubo() {
+  if (isnan(desvioPressao)) return "Tubo: sem leitura";
+  return String("Tubo ") + (desvioPressao >= 0 ? "+" : "") + String((int)lroundf(desvioPressao)) + " Pa";
+}
+
 void iniciarAutoteste() {
+  if (travariaPressao) {
+    // transformador puxando: nem comeca (mostra o motivo na tela de resultado)
+    resultadoAutoteste[0] = "AUTOTESTE BLOQUEADO";
+    resultadoAutoteste[1] = "Transf. puxando ar";
+    resultadoAutoteste[2] = textoDesvioTubo();
+    resultadoAutoteste[3] = "Tente mais tarde";
+    mostrandoResultadoAutoteste = true;
+    fimAutotesteMs = millis();
+    ultimoLcdMs = 0;
+    Serial.println("Autoteste: bloqueado - transformador puxando ar pelo tubo");
+    return;
+  }
   autotesteAtivo = true;
   posVentilando = false;
   mostrandoResultadoAutoteste = false;
@@ -1471,6 +1527,13 @@ void cancelarAutoteste() {
 // com uma metade ligada, o sensor de controle dela e lido a cada ~4 s).
 void executarAutoteste() {
   unsigned long tempo = millis() - inicioEtapaAutotesteMs;
+
+  // Transformador comecou a puxar ar: para (a etapa em andamento nao conta, nem como falha)
+  if (travariaPressao) {
+    resultadoAutoteste[3] = "Parou: transf. puxa";
+    encerrarAutoteste("AUTOTESTE PARADO");
+    return;
+  }
 
   float maisQuente = temperaturaMaximaLeito();
   if (!isnan(maisQuente) && maisQuente >= TEMPERATURA_EMERGENCIA) {
@@ -1664,6 +1727,8 @@ void verificarAlarmes(String *lista, int maximo, int &n, bool &falha, bool &aler
   for (int i = 0; i < TOTAL_METADES; i++) {
     if (falhaResistencia[i] && marcar(true)) lista[n++] = String("FALHA resist. ") + NOME_CURTO_METADE[i];
   }
+  // tubo sem leitura: o automatico nao regenera (nao da pra saber se o transformador esta puxando)
+  if (leituraInicialCompleta && !sensores[S_TUBO].ok && marcar(true)) lista[n++] = "FALHA sens. tubo";
   if (cicloEsgotado) {
     if (marcar(false)) lista[n++] = "ALERTA ciclo esgotou";
   }
@@ -1672,6 +1737,15 @@ void verificarAlarmes(String *lista, int maximo, int &n, bool &falha, bool &aler
   }
   if (alertaReinicio) {
     if (marcar(false)) lista[n++] = textoAlertaReinicio();
+  }
+  // Transformador puxando SEGURANDO uma regeneracao (no automatico, com ciclo pendente, ventilacao
+  // ou o meio pedindo pra secar). So puxar, com nada pra regenerar, e normal (toda noite) e nao
+  // vira alarme.
+  if (!modoManual && travariaPressao && (cicloIncompleto || posVentilando || meioUmido())) {
+    if (marcar(false)) lista[n++] = "ALERTA transf. puxa";
+  }
+  if (alertaTravaLonga) {
+    if (marcar(false)) lista[n++] = "ALERTA trava 12h";
   }
 }
 
@@ -1742,6 +1816,8 @@ String tempoLigado() {
   return b;
 }
 
+String textoTubo();  // tela 3, mais abaixo
+
 // Tela 1: situacao (muda com o estado do secador)
 void telaSituacao(String l[4]) {
   const Sensor &controleBaixo = sensores[SENSOR_CONTROLE[0]];
@@ -1753,6 +1829,15 @@ void telaSituacao(String l[4]) {
     l[1] = String("Baixo ") + (metadeAquecendo[0] ? "ON " : "OFF") + "  Cima " + (metadeAquecendo[1] ? "ON" : "OFF");
     l[2] = String("Vent ") + (ventoinhaLigada ? "ON " : "OFF") + "  T " + tempCurta(controleBaixo) + "/" +
            tempCurta(controleCima) + "C";
+  } else if (leituraInicialCompleta && bloqueioPressao() &&
+             (travariaPressao || cicloIncompleto || posVentilando || meioUmido())) {
+    // Trava por pressao segurando (ou podendo segurar) uma regeneracao
+    bool travadoDeVerdade = travariaPressao || !sensores[S_TUBO].ok;
+    l[0] = alinhar(travadoDeVerdade ? "TRAVADO" : "AGUARDANDO", motivoBloqueioPressao());
+    l[1] = textoTubo();
+    if (cicloIncompleto) l[2] = "Ciclo pendente " + duracaoHM((uint32_t)segundosCiclo);
+    else if (posVentilando) l[2] = "Ventilacao parada";
+    else l[2] = "Silica pede secagem";
   } else if (leitoAquecendo()) {
     // T e Pot: metade de baixo / metade de cima (T = sensor de controle de cada uma)
     l[0] = alinhar("REGENERANDO", duracaoHM((uint32_t)segundosCiclo));
@@ -1821,7 +1906,7 @@ void telaSensores(String l[4]) {
   }
 }
 
-// Linha do tubo do transformador: "Tubo -12 Pa        ok", "Tubo -520 Pa TRAVARIA" (simulacao)
+// Linha do tubo do transformador: "Tubo -12 Pa        ok", "Tubo -520 Pa  PUXANDO"
 // ou, formando a referencia, "Tubo ref 12/60 min".
 String textoTubo() {
   if (!sensores[S_TUBO].ok) return "Tubo: sem leitura";
@@ -1829,7 +1914,7 @@ String textoTubo() {
     return "Tubo ref " + String(quantMediasPressao) + "/" + String(MINUTOS_REFERENCIA_PRESSAO) + " min";
   }
   String desvio = (desvioPressao >= 0 ? "+" : "") + String((int)lroundf(desvioPressao)) + " Pa";
-  return alinhar("Tubo " + desvio, travariaPressao ? "TRAVARIA" : "ok");
+  return alinhar("Tubo " + desvio, travariaPressao ? "PUXANDO" : "ok");
 }
 
 // Tela 3: sistema
@@ -1997,6 +2082,7 @@ void avancarTela() {
     case TELA_SITUACAO: telaAtual = (falha || alerta) ? TELA_ALARMES : TELA_SENSORES; break;
     case TELA_ALARMES:
       alertaReinicio = false;  // visto
+      alertaTravaLonga = false;
       telaAtual = TELA_SENSORES;
       break;
     case TELA_SENSORES: telaAtual = TELA_SISTEMA; break;

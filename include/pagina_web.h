@@ -712,7 +712,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         <div class="ciclo-card">
           <div class="cabecalho"><span class="nome">Regeneração</span><span class="chips"><span class="estado-chip" id="chipCiclo">--</span><span class="ciclo-pendente-chip" id="chipPendente" hidden>ciclo pendente</span></span></div>
           <div class="medida">
-            <div class="medida-cab"><span id="rotuloMaior">Umidade mais alta</span><b id="valorSatMaior" class="num">--%</b></div>
+            <div class="medida-cab"><span id="rotuloMaior">Umidade do meio</span><b id="valorSatMaior" class="num">--%</b></div>
             <div class="trilho-limite">
               <div class="barra-saturacao"><i id="barraMaior" style="width:0%;background:var(--silica-dry)"></i></div>
               <span class="marca-limite" id="marcaMaior" hidden></span>
@@ -775,10 +775,12 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
             </div>
             <span class="nota" id="notaCiclos">regenerações desde a instalação</span>
           </div>
-          <div class="tile-grande">
-            <span class="rotulo">Temperatura ambiente</span>
-            <span class="valor num" id="valorAmbiente">--<span class="unid">&deg;C</span></span>
-            <span class="nota" id="valorPressao">BMP180</span>
+          <div class="tile-grande" title="Desvio = pressão no tubo do transformador menos a média da última hora. Bem negativo = transformador puxando ar.">
+            <span class="rotulo">Pressão do tubo</span>
+            <span class="valor num" id="valorDesvioTubo">--<span class="unid">Pa</span></span>
+            <span class="nota" id="notaTubo">BMP180</span>
+            <canvas id="graficoTubo" style="width:100%;height:32px;display:block;margin-top:4px"></canvas>
+            <span class="nota" id="notaTubo24h"></span>
           </div>
           <div class="tile-grande">
             <span class="rotulo">Ventoinha 1</span>
@@ -1011,18 +1013,31 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   aplicarMostrarFluxo();
 
   // Ordem fixa dos sensores em /dados e /historico: os 4 SHT40 da silica de baixo pra cima, depois
-  // BMP180 (ambiente) e LM35 (placa). Cada metade de resistencias e dosada pelo sensor mais alto dela.
+  // BMP180 (no tubo do transformador) e LM35 (placa). Cada metade de resistencias e dosada pelo
+  // sensor mais alto dela. O ciclo liga pelos 2 sensores do meio (o topo recebe o ar de fora direto
+  // e marca mais umidade que a silica) e termina pela base.
   var S_BASE = 0, SENSORES_SILICA = 4;
+  var SENSORES_LIGAR = [1, 2];
   var SENSOR_CONTROLE = [1, 3];  // metade de baixo: meio inferior; metade de cima: topo
   var NOMES_CURTOS = ['base', 'meio inferior', 'meio superior', 'topo'];
 
-  // O sensor da silica com a umidade mais alta (o que decide quando o ciclo liga): { idx, valor }
+  // O sensor da silica com a umidade mais alta (nivel do desenho): { idx, valor }
   function maisUmido(sensores) {
     var maior = null;
     for (var k = 0; k < SENSORES_SILICA; k++) {
       var s = sensores[k];
       if (s && s.ok && (!maior || s.valor2 > maior.valor)) maior = { idx: k, valor: s.valor2 };
     }
+    return maior;
+  }
+
+  // O sensor do meio mais umido (o que liga o ciclo): { idx, valor }
+  function maisUmidoMeio(sensores) {
+    var maior = null;
+    SENSORES_LIGAR.forEach(function (k) {
+      var s = sensores[k];
+      if (s && s.ok && (!maior || s.valor2 > maior.valor)) maior = { idx: k, valor: s.valor2 };
+    });
     return maior;
   }
 
@@ -1113,12 +1128,28 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       ventilando: d.ciclo.posVentilacaoSeg > 0,
       modo: d.modoManual, limites: d.limites, falha: d.alarmeFalha, sat: d.alarmeSaturacao,
       ciclos: d.ciclosSilica, uptime: d.uptime, ok: d.sensores.map(function (s) { return s.ok; }),
+      travaria: !!(d.tubo && d.tubo.travaria), refPronta: !!(d.tubo && d.tubo.referenciaPronta),
+      liberacoesTubo: d.tubo ? d.tubo.liberacoesPorTempo || 0 : 0,
     };
     var agora = anteriorEventos;
+    var desvioTexto = d.tubo && d.tubo.desvioPa != null ? ' (desvio ' + comSinal(d.tubo.desvioPa) + ' Pa)' : '';
     if (!a) {
       registrarEvento('info', 'Página aberta: eventos registrados a partir de agora');
       if (d.ciclo.esgotado) registrarEvento('aviso', textoCicloEsgotado(d));
+      if (agora.travaria) registrarEvento('aviso', 'Pressão do tubo: transformador puxando ar' + desvioTexto + ' — o secador travaria (simulação)');
       return;
+    }
+    if (agora.travaria !== a.travaria) {
+      registrarEvento(agora.travaria ? 'aviso' : 'info', agora.travaria
+        ? 'Pressão do tubo: transformador puxando ar' + desvioTexto + ' — o secador TRAVARIA (simulação, nada foi desligado)'
+        : 'Pressão do tubo: normalizada' + desvioTexto + ' — liberaria (simulação)');
+    }
+    if (agora.liberacoesTubo > a.liberacoesTubo) {
+      registrarEvento('aviso', 'Pressão do tubo: travaria há mais de ' + Math.round((d.tubo.travaMaximaSeg || 43200) / 3600) +
+        ' h e foi liberada pela segurança; referência descartada, formando outra (simulação)');
+    }
+    if (agora.refPronta && !a.refPronta && d.tubo.referenciaPa != null) {
+      registrarEvento('info', 'Pressão do tubo: referência pronta (' + d.tubo.referenciaPa.toFixed(0) + ' Pa)');
     }
     if (!a.conectado) registrarEvento('info', 'Conexão com o ESP32 restabelecida');
     if (d.uptime < a.uptime) {
@@ -1218,6 +1249,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       ip: w.ip, rssi: w.rssi, rede: w.rede, clientes: w.clientes,  // rede/clientes: so na rede propria
       uptime: w.uptime, compilado: w.compilado, reinicio: w.reinicio, etapaReinicio: w.etapaReinicio,
       referencias: w.referencias,  // emergencia (tempCorte), alvo (tempReliga) e ciclos maximos
+      tubo: w.tubo || null,        // pressao do tubo do transformador (ver aplicarTubo)
     };
     // mini-grafico de cada cartao: ultima 1 h do historico (LM35 so tem temperatura)
     d.historico = sensores.map(function (s, i) {
@@ -1283,6 +1315,42 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
 
   function formatarLimite(v) { return String(Math.round(v * 10) / 10); }
 
+  // -12 / +8 (Pa)
+  function comSinal(v) { return (v > 0 ? '+' : '') + Math.round(v); }
+
+  // Cartao "Pressao do tubo": desvio (pressao agora - media da ultima hora), referencia, trava
+  // simulada (etapa 1: o firmware ainda nao trava nada) e o desvio do historico (ate 24 h).
+  function aplicarTubo(d) {
+    var t = d.tubo;
+    var valor = document.getElementById('valorDesvioTubo'), nota = document.getElementById('notaTubo');
+    var canvas = document.getElementById('graficoTubo'), nota24 = document.getElementById('notaTubo24h');
+    if (!t || t.pressaoPa == null) {
+      valor.innerHTML = '--<span class="unid">Pa</span>';
+      valor.style.color = '';
+      nota.textContent = t ? 'BMP180 sem leitura' : 'BMP180';
+    } else {
+      valor.innerHTML = (t.desvioPa == null ? '--' : comSinal(t.desvioPa)) + '<span class="unid">Pa</span>';
+      valor.style.color = t.travaria ? 'var(--danger)' : '';
+      if (!t.referenciaPronta) {
+        nota.textContent = 'formando referência ' + t.minutosReferencia + '/' + t.minutosNecessarios + ' min · ' + t.pressaoPa.toFixed(0) + ' Pa';
+      } else if (t.travaria) {
+        nota.textContent = 'TRAVARIA (simulação) há ' + formatarDuracao(t.travaDesdeSeg || 0) +
+          ': transformador puxando ar · libera sozinho em ' + Math.round((t.travaMaximaSeg || 43200) / 3600) + ' h';
+      } else {
+        nota.textContent = 'referência ' + t.referenciaPa.toFixed(0) + ' Pa · travaria abaixo de -' + t.limitePa.toFixed(0) + ' Pa';
+      }
+    }
+    var serie = ((historicoWifi && historicoWifi.dados.desvioTubo) || []).filter(function (v) { return v != null; });
+    if (serie.length >= 2) {
+      desenharSparkline(canvas, serie, '#a78bfa');
+      nota24.textContent = 'histórico: mín ' + comSinal(Math.min.apply(null, serie)) + ' · máx ' +
+        comSinal(Math.max.apply(null, serie)) + ' Pa' + (t && t.vezesTravaria ? ' · travaria ' + t.vezesTravaria + 'x' : '');
+    } else {
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      nota24.textContent = '';
+    }
+  }
+
   // Barra de umidade do cartao (sufixo 'Maior' ou 'Base') com o marcador do limite do automatico
   // que vale pra ela. Devolve a umidade em % (ou null sem leitura).
   function aplicarMedida(sufixo, sensor, limite, textoLimite, classeNota) {
@@ -1330,9 +1398,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     var sensores = d.sensores || [], lim = limitesAtuais;
     var ciclo = d.ciclo || {}, metades = d.metades || [];
 
-    var maior = maisUmido(sensores);
-    document.getElementById('rotuloMaior').textContent = 'Umidade mais alta' + (maior ? ' (' + NOMES_CURTOS[maior.idx] + ')' : '');
-    aplicarMedida('Maior', maior ? sensores[maior.idx] : null, lim && lim.ligar, 'liga acima de',
+    var maior = maisUmido(sensores), meio = maisUmidoMeio(sensores);
+    document.getElementById('rotuloMaior').textContent = 'Umidade do meio' + (meio ? ' (' + NOMES_CURTOS[meio.idx] + ')' : '');
+    aplicarMedida('Maior', meio ? sensores[meio.idx] : null, lim && lim.ligar, 'liga acima de',
       function (pct, limite) { return pct > limite ? 'alerta' : ''; });
     aplicarMedida('Base', sensores[S_BASE], lim && lim.desligar, 'desliga abaixo de',
       function (pct, limite) { return pct < limite ? 'ok' : ''; });
@@ -1467,7 +1535,6 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     ultimoConectado = d.conectado;
 
     var sensores = d.sensores || [];
-    var ambiente = acharSensor(sensores, 'BMP180');
 
     // antes da primeira leitura do ESP os limites chegam zerados: sem marcadores ate la
     limitesAtuais = d.limites && d.limites.ligar > d.limites.desligar ? d.limites : null;
@@ -1494,13 +1561,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       ? 'Manual: os botões de cada metade de resistências e das ventoinhas comandam as saídas direto.'
       : 'No automático o ESP decide sozinho; resistências e Ventoinha 1 ficam bloqueadas. A Ventoinha 2 (teste) funciona nos dois modos.';
 
-    if (ambiente && ambiente.ok) {
-      animarValor('valorAmbiente', ambiente.valor1, function (v) { return v.toFixed(1) + '<span class="unid">&deg;C</span>'; });
-      document.getElementById('valorPressao').textContent = 'BMP180 · ' + ambiente.valor2.toFixed(0) + ' Pa';
-    } else {
-      document.getElementById('valorAmbiente').innerHTML = '--<span class="unid">&deg;C</span>';
-      document.getElementById('valorPressao').textContent = 'BMP180 · sem leitura';
-    }
+    aplicarTubo(d);
 
     // CICLOS_MAXIMOS (config.json, igual ao CICLOS_MAXIMOS_SILICA do firmware) ainda e provisorio,
     // ate ter o numero real do fabricante da silica-gel.
@@ -1671,8 +1732,8 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     } else if (ciclo.esgotado) {
       atividade = 'Em espera · último ciclo encerrado pelo tempo máximo (' + horasMaximoCiclo(d) + ' h)';
     } else {
-      var maior = maisUmido(d.sensores || []);
-      atividade = 'Em espera' + (maior && limitesAtuais ? ' · umidade mais alta ' + maior.valor.toFixed(0) +
+      var maior = maisUmidoMeio(d.sensores || []);
+      atividade = 'Em espera' + (maior && limitesAtuais ? ' · umidade do meio ' + maior.valor.toFixed(0) +
         '% (liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%)' : '');
     }
     var elAtividade = document.getElementById('statusAtividade');
@@ -1912,7 +1973,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     }
     if (!limitesAtuais) return [];
     return [
-      { v: limitesAtuais.ligar, rotulo: 'liga ' + formatarLimite(limitesAtuais.ligar) + '% (qualquer)' },
+      { v: limitesAtuais.ligar, rotulo: 'liga ' + formatarLimite(limitesAtuais.ligar) + '% (meio)' },
       { v: limitesAtuais.desligar, rotulo: 'desliga ' + formatarLimite(limitesAtuais.desligar) + '% (base)' },
     ];
   }
@@ -2374,7 +2435,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       refs.push({ v: TEMP_DESLIGAR, rotulo: 'emergência ' + TEMP_DESLIGAR + '°C', cor: '--danger' });
       refs.push({ v: TEMP_RELIGAR, rotulo: 'alvo ' + TEMP_RELIGAR + '°C', cor: '--accent' });
     } else if (metrica === 'v2' && limitesAtuais && silica) {
-      refs.push({ v: limitesAtuais.ligar, rotulo: 'liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%', cor: '--accent' });
+      if (SENSORES_LIGAR.indexOf(idx) !== -1) {
+        refs.push({ v: limitesAtuais.ligar, rotulo: 'liga acima de ' + formatarLimite(limitesAtuais.ligar) + '%', cor: '--accent' });
+      }
       if (idx === S_BASE) refs.push({ v: limitesAtuais.desligar, rotulo: 'desliga abaixo de ' + formatarLimite(limitesAtuais.desligar) + '%', cor: '--accent-2' });
     }
     return refs;

@@ -119,8 +119,7 @@ para a primeira. Ao trocar, a primeira linha mostra por 1,5 s o nome e o número
    temperatura e potência de cada metade, umidade contra os limites e o último ciclo. Quando a
    pressão do tubo segura uma regeneração, mostra `TRAVADO   tubo puxa` (ou `sem sensor`) ou
    `AGUARDANDO  ref.tubo`, o desvio do tubo e o motivo (ciclo pendente, ventilação parada ou sílica
-   pedindo secagem). O rodapé alterna o IP e os
-   ciclos feitos e, com alarme, mostra só os alarmes.
+   pedindo secagem). O rodapé alterna o IP e os ciclos feitos e, com alarme, mostra só os alarmes.
 2. **Sensores:** a coluna de cima para baixo, com temperatura, umidade relativa e umidade absoluta
    (g/m³) de cada sensor.
 3. **Sistema:** ciclos feitos e duração do último, pressão do tubo do transformador (desvio, ou o
@@ -239,41 +238,16 @@ depois da primeira hora de funcionamento. Ao religar, a primeira leitura é comp
 
 Formando referência nova, a regeneração espera 1 h (ver a tabela da trava). Sem referência salva
 (primeira instalação), ele forma uma nova; como a sílica vem seca, não há o que regenerar nessa
-primeira hora. Montar na bancada e levar para o
-campo funciona sozinho: a pressão cai ~12 Pa por metro de altitude, então com mais de uns 15–20 m de
+primeira hora. Montar na bancada e levar para o campo funciona sozinho: a pressão cai ~12 Pa por metro de altitude, então com mais de uns 15–20 m de
 diferença a salva da bancada é descartada e ele forma outra no campo.
 
 **Segurança: no máximo 12 h travado.** Não é outra trava: é uma saída para a mesma trava não ficar
 presa. O normal é ela soltar sozinha pela pressão (regra dos 3 min). O relógio de 12 h começa quando
 a trava ativa (se soltar e travar de novo, recomeça; depois de um reinício que já trava, conta de
-quando religou). Se ficar travado por mais de **12 h** (o transformador não
-costuma puxar tanto tempo seguido; o mais provável é a pressão do tempo ter mudado durante uma falta
+quando religou). Se ficar travado por mais de **12 h** (o transformador não costuma puxar tanto tempo seguido; o mais provável é a pressão do tempo ter mudado durante uma falta
 de energia longa), ele libera, **apaga a referência salva** e forma uma nova (1 h, sem regenerar).
 Fica o alerta `ALERTA trava 12h` (vermelho piscando) até passar pela tela de alarmes, e um evento na
 página.
-
-**Onde aparece.**
-
-- **Página:** cartão "Pressão do tubo" com o desvio (vermelho quando travado), a referência ou
-  "formando referência 12/60 min — regeneração bloqueada até ficar pronta", há quanto tempo está
-  travado, um gráfico do desvio e o mínimo e o máximo do histórico (até 24 h). No manual, a nota diz
-  "(manual: sem trava)". O estado da regeneração mostra "Travado: transformador puxando ar pelo tubo
-  · ciclo pendente, retoma quando liberar". Eventos: "regeneração TRAVADA", "trava liberada",
-  "referência pronta" e "liberada pela segurança de 12 h".
-- **Display:** tela 1 com `TRAVADO` / `AGUARDANDO` (ver [Display](#lógica-de-controle)); tela 3:
-  `Tubo -12 Pa  ok`, `Tubo -520 Pa PUXANDO` ou `Tubo ref 12/60 min`.
-- **Alarmes:** `FALHA sens. tubo` (sensor sem leitura, vermelho fixo), `ALERTA transf. puxa` (só
-  quando a trava está segurando uma regeneração, vermelho piscando) e `ALERTA trava 12h`.
-- **Serial:** cada trava / liberação / referência aproveitada ou descartada.
-- **CSV** (`/historico.csv`): linhas "Desvio do tubo" a cada 2 min.
-- **/dados:** objeto `tubo` (pressão, referência, desvio, pronta, minutos, travado (`travaria`), há
-  quanto tempo, quantas vezes, liberações por tempo, `bloqueiaRegeneracao`).
-
-**Onde ajustar os valores.** Nos `#define` do começo da seção "Pressao do tubo" de
-`src/teste_estagio_unico.cpp` (e iguais em `src/secador_rede_propria.cpp`), marcados com
-`>>> VALORES PRA AJUSTAR DEPOIS DE MEDIR <<<`. Ver a tabela de [parâmetros](#parâmetros-teste_estagio_unicocpp).
-O principal é `LIMITE_TRAVA_PRESSAO_PA`: olhar o gráfico do desvio com o transformador puxando de
-verdade e escolher um valor que a puxada sempre passa, mas a variação normal não.
 
 **Limitações (um sensor só).**
 
@@ -286,7 +260,7 @@ verdade e escolher um valor que a puxada sempre passa, mas a variação normal n
 - **Ventoinha:** se ligar/desligar a ventoinha mexer na pressão do tubo, isso aparece no gráfico e a
   lógica vai precisar ignorar esses momentos.
 - **Valores ainda não medidos em campo:** 500 Pa, 2 leituras e 3 min são valores iniciais. Conferir
-  com o gráfico do desvio e ajustar (ver "Onde ajustar os valores").
+  com o gráfico do desvio e ajustar (ver [Parâmetros](#parâmetros-teste_estagio_unicocpp)).
 
 ### Parâmetros (`teste_estagio_unico.cpp`)
 

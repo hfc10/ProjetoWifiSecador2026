@@ -275,16 +275,6 @@ página.
 O principal é `LIMITE_TRAVA_PRESSAO_PA`: olhar o gráfico do desvio com o transformador puxando de
 verdade e escolher um valor que a puxada sempre passa, mas a variação normal não.
 
-Mantenha o formato dos números ao trocar: `f` no fim marca `float` (número com vírgula; sem ele seria
-`double`, que o ESP32-S3 calcula mais devagar) e `UL` marca `unsigned long` (inteiro de 32 bits sem
-sinal, o tipo do `millis()`, para a conta do tempo em ms não estourar). Exemplos:
-
-```cpp
-#define LIMITE_TRAVA_PRESSAO_PA 350.0f                  // 350 Pa
-#define TEMPO_LIBERAR_TRAVA_MS (5UL * 60UL * 1000UL)     // 5 min
-#define TEMPO_MAXIMO_TRAVA_MS (8UL * 3600UL * 1000UL)    // 8 h
-```
-
 **Limitações (um sensor só).**
 
 - **Queda lenta:** se a pressão cair devagar, a referência acompanha uma parte. No teste da lógica,

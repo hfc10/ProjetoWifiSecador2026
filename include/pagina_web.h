@@ -1136,17 +1136,17 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     if (!a) {
       registrarEvento('info', 'Página aberta: eventos registrados a partir de agora');
       if (d.ciclo.esgotado) registrarEvento('aviso', textoCicloEsgotado(d));
-      if (agora.travaria) registrarEvento('aviso', 'Pressão do tubo: transformador puxando ar' + desvioTexto + ' — o secador travaria (simulação)');
+      if (agora.travaria) registrarEvento('aviso', 'Pressão do tubo: transformador puxando ar' + desvioTexto + (d.modoManual ? ' (manual: sem trava)' : ' — regeneração travada'));
       return;
     }
     if (agora.travaria !== a.travaria) {
       registrarEvento(agora.travaria ? 'aviso' : 'info', agora.travaria
-        ? 'Pressão do tubo: transformador puxando ar' + desvioTexto + ' — o secador TRAVARIA (simulação, nada foi desligado)'
-        : 'Pressão do tubo: normalizada' + desvioTexto + ' — liberaria (simulação)');
+        ? 'Pressão do tubo: transformador puxando ar' + desvioTexto + (d.modoManual ? ' (manual: sem trava)' : ' — regeneração TRAVADA')
+        : 'Pressão do tubo: normalizada' + desvioTexto + ' — trava liberada');
     }
     if (agora.liberacoesTubo > a.liberacoesTubo) {
       registrarEvento('aviso', 'Pressão do tubo: travaria há mais de ' + Math.round((d.tubo.travaMaximaSeg || 43200) / 3600) +
-        ' h e foi liberada pela segurança; referência descartada, formando outra (simulação)');
+        ' h e foi liberada pela segurança; referência descartada, formando outra (regeneração bloqueada nessa 1 h)');
     }
     if (agora.refPronta && !a.refPronta && d.tubo.referenciaPa != null) {
       registrarEvento('info', 'Pressão do tubo: referência pronta (' + d.tubo.referenciaPa.toFixed(0) + ' Pa)');
@@ -1318,8 +1318,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   // -12 / +8 (Pa)
   function comSinal(v) { return (v > 0 ? '+' : '') + Math.round(v); }
 
-  // Cartao "Pressao do tubo": desvio (pressao agora - media da ultima hora), referencia, trava
-  // simulada (etapa 1: o firmware ainda nao trava nada) e o desvio do historico (ate 24 h).
+  // Cartao "Pressao do tubo": desvio (pressao agora - media da ultima hora), referencia, trava (no
+  // automatico, transformador puxando = regeneracao travada; no manual so aviso) e o desvio do
+  // historico (ate 24 h).
   function aplicarTubo(d) {
     var t = d.tubo;
     var valor = document.getElementById('valorDesvioTubo'), nota = document.getElementById('notaTubo');
@@ -1332,12 +1333,13 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       valor.innerHTML = (t.desvioPa == null ? '--' : comSinal(t.desvioPa)) + '<span class="unid">Pa</span>';
       valor.style.color = t.travaria ? 'var(--danger)' : '';
       if (!t.referenciaPronta) {
-        nota.textContent = 'formando referência ' + t.minutosReferencia + '/' + t.minutosNecessarios + ' min · ' + t.pressaoPa.toFixed(0) + ' Pa';
+        nota.textContent = 'formando referência ' + t.minutosReferencia + '/' + t.minutosNecessarios + ' min · ' +
+          t.pressaoPa.toFixed(0) + ' Pa' + (d.modoManual ? '' : ' · regeneração bloqueada até ficar pronta');
       } else if (t.travaria) {
-        nota.textContent = 'TRAVARIA (simulação) há ' + formatarDuracao(t.travaDesdeSeg || 0) +
-          ': transformador puxando ar · libera sozinho em ' + Math.round((t.travaMaximaSeg || 43200) / 3600) + ' h';
+        nota.textContent = (d.modoManual ? 'Transformador puxando ar (manual: sem trava)' : 'TRAVADO: transformador puxando ar') +
+          ' · há ' + formatarDuracao(t.travaDesdeSeg || 0) + ' · libera sozinho em ' + Math.round((t.travaMaximaSeg || 43200) / 3600) + ' h';
       } else {
-        nota.textContent = 'referência ' + t.referenciaPa.toFixed(0) + ' Pa · travaria abaixo de -' + t.limitePa.toFixed(0) + ' Pa';
+        nota.textContent = 'referência ' + t.referenciaPa.toFixed(0) + ' Pa · trava abaixo de -' + t.limitePa.toFixed(0) + ' Pa';
       }
     }
     var serie = ((historicoWifi && historicoWifi.dados.desvioTubo) || []).filter(function (v) { return v != null; });
@@ -1720,8 +1722,15 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
 
     var ciclo = d.ciclo || {}, metades = d.metades || [];
     var atividade;
+    var tubo = d.tubo;
     if (!d.conectado) atividade = 'Sem dados do ESP32';
-    else if (ciclo.aquecendo) {
+    else if (tubo && tubo.bloqueiaRegeneracao && (tubo.travaria || ciclo.pendente)) {
+      // trava por pressao (so no automatico) segurando a regeneracao
+      if (tubo.pressaoPa == null) atividade = 'Travado: sensor de pressão do tubo sem leitura';
+      else if (tubo.travaria) atividade = 'Travado: transformador puxando ar pelo tubo';
+      else atividade = 'Aguardando a referência de pressão do tubo (' + tubo.minutosReferencia + '/' + tubo.minutosNecessarios + ' min)';
+      if (ciclo.pendente) atividade += ' · ciclo pendente, retoma quando liberar';
+    } else if (ciclo.aquecendo) {
       atividade = (d.modoManual ? 'Aquecendo no manual' : 'Regenerando') + ' · ' + metades.map(textoMetade).join(' / ') +
         (ciclo.desdeSeg != null ? ' · há ' + formatarDuracao(ciclo.desdeSeg) : '') +
         (!d.modoManual && ciclo.tempoSeg ? ' · ciclo ' + formatarDuracao(ciclo.tempoSeg) + ' de ' + horasMaximoCiclo(d) + ' h' : '');

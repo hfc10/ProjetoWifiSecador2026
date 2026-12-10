@@ -68,7 +68,7 @@ Placa "Secador de Ar V1.1", ESP32-S3 (`esp32-s3-devkitc-1`).
 | Meio inferior (SHT40) | 1 | Liga o ciclo; dosa a potência da metade de baixo |
 | Meio superior (SHT40) | 2 | Liga o ciclo |
 | Topo (SHT40) | 4 | Dosa a potência da metade de cima (não liga o ciclo: recebe o ar de fora direto) |
-| Tubo do transformador (BMP180) | 6 | Pressão no tubo que vai para o transformador (por enquanto só medição) |
+| Tubo do transformador (BMP180) | 6 | Pressão no tubo que vai para o transformador: trava a regeneração quando ele puxa ar |
 
 **Caminho do ar na regeneração:** a ventoinha, embaixo, joga o ar para os lados; ele sobe pelo vão
 entre o tubo maior e o tubo da sílica, entra por cima da sílica, desce por ela e o vapor sai por
@@ -91,6 +91,10 @@ capacitores junto do módulo.
   e o ciclo só volta a ligar depois que nenhum sensor do meio estiver acima do limite de ligar.
 - O ciclo em andamento fica marcado na NVS: depois de queda de energia ou watchdog ele é retomado.
 - Nenhuma partida até todos os sensores terem sido lidos uma vez (~12 s após o boot).
+- **Trava pela pressão do tubo:** com o transformador puxando ar, o sensor do tubo sem leitura ou a
+  referência de pressão ainda se formando, resistências e ventoinha ficam desligadas e nenhum ciclo
+  começa. Um ciclo em andamento fica pendente e é retomado ao liberar (ver
+  [Pressão do tubo](#pressão-do-tubo-do-transformador)).
 
 **Calor:** cada metade tem um controle de potência PI com previsão, num PWM lento de janela de
 20 s, para segurar o seu sensor (meio inferior / topo) no alvo (padrão 85 °C, ajustável de 30 a
@@ -99,7 +103,8 @@ até tudo cair abaixo do alvo.
 
 **Manual:** cada metade e as ventoinhas pelos botões da página. Resistências a 100%, com corte na
 temperatura máxima do manual (padrão 50 °C). Entrar no manual apaga o ciclo pendente; voltar ao
-automático desliga tudo.
+automático desliga tudo. **A trava pela pressão do tubo não atua no manual**: quem está no manual
+comanda as saídas (a página só mostra o desvio do tubo).
 
 **Segurança:** watchdog de 30 s; saídas desligadas no boot; sensor sem leitura nunca liga nada;
 leitura do SHT40 com CRC errado é descartada; 30 min sem WiFi desligam tudo e pausam o controle
@@ -110,8 +115,11 @@ loop (antes isso fazia o watchdog reiniciar o ESP umas 4–5 h depois de ligar).
 **Display 20x4:** 3 telas, trocadas pelo botão **TELA** (GPIO4). Sem mexer por 60 s, volta sozinho
 para a primeira. Ao trocar, a primeira linha mostra por 1,5 s o nome e o número da tela.
 
-1. **Situação:** estado (repouso / regenerando / ventilando / manual) com o tempo, temperatura e
-   potência de cada metade, umidade contra os limites e o último ciclo. O rodapé alterna o IP e os
+1. **Situação:** estado (repouso / regenerando / ventilando / manual / travado) com o tempo,
+   temperatura e potência de cada metade, umidade contra os limites e o último ciclo. Quando a
+   pressão do tubo segura uma regeneração, mostra `TRAVADO   tubo puxa` (ou `sem sensor`) ou
+   `AGUARDANDO  ref.tubo`, o desvio do tubo e o motivo (ciclo pendente, ventilação parada ou sílica
+   pedindo secagem). O rodapé alterna o IP e os
    ciclos feitos e, com alarme, mostra só os alarmes.
 2. **Sensores:** a coluna de cima para baixo, com temperatura, umidade relativa e umidade absoluta
    (g/m³) de cada sensor.
@@ -125,10 +133,10 @@ Com alarme ativo, entra uma **tela de alarmes** logo depois da primeira (3 por v
 | LED | Fixo | Piscando (1 Hz) |
 |---|---|---|
 | Amarelo | Ciclo em andamento (aquecendo ou na ventilação depois) | Fora do automático: manual ou autoteste |
-| Vermelho | **Falha:** emergência, sensor sem leitura, placa acima de 70 °C, resistência reprovada no autoteste | **Alerta:** ciclo esgotado, sem WiFi, reinício por watchdog/panic ou queda de tensão |
+| Vermelho | **Falha:** emergência, sensor sem leitura (inclusive o do tubo), placa acima de 70 °C, resistência reprovada no autoteste | **Alerta:** ciclo esgotado, sem WiFi, reinício por watchdog/panic ou queda de tensão, transformador puxando ar segurando uma regeneração, trava do tubo liberada pela segurança de 12 h |
 
-Os dois apagados = em espera. O alerta de reinício fica até alguém passar pela tela de alarmes com o
-botão TELA. Ao ligar, cada LED acende 2 s, com o nome no display.
+Os dois apagados = em espera. Os alertas de reinício e de trava de 12 h ficam até alguém passar pela
+tela de alarmes com o botão TELA. Ao ligar, cada LED acende 2 s, com o nome no display.
 
 **Autoteste** (segurar o botão **TESTE**, GPIO5, por 3 s; um toque cancela):
 
@@ -143,7 +151,15 @@ nas saídas. O resultado fica no display por 2 min ou até tocar TELA. Um botão
 ignorado até ser solto, para nunca disparar o autoteste sozinho.
 
 O autoteste para antes do fim se: você der um toque no TESTE (cancela), algum sensor passar de
-105 °C, faltar WiFi por 30 min (só no hotspot) ou o ESP reiniciar (não recomeça sozinho).
+105 °C, o transformador começar a puxar ar (ver abaixo), faltar WiFi por 30 min (só no hotspot) ou
+o ESP reiniciar (não recomeça sozinho).
+
+**Autoteste e pressão do tubo:** com o transformador puxando ar (trava do tubo ativa), o autoteste
+**não começa**: o display mostra `AUTOTESTE BLOQUEADO` com o desvio do tubo. Se a puxada começar no
+meio, ele **para** (`AUTOTESTE PARADO`), e a etapa em andamento não conta, nem como falha. Aquecer ou
+ventilar nessa hora mandaria vapor para o transformador. Com a referência de pressão ainda se
+formando (primeira hora) ou o sensor do tubo sem leitura, o autoteste funciona normal, para dar para
+testar na instalação.
 
 **Metade reprovada** vira falha (vermelho fixo) e só sai quando **essa metade** passar num
 autoteste. Teste cancelado, interrompido ou sem leitura do sensor não muda o resultado anterior. A
@@ -152,16 +168,28 @@ teste. Ela só avisa, não bloqueia o automático. Como as 4 resistências de um
 teste não identifica qual queimou, e uma só queimada pode passar (a metade ainda aquece, mais
 devagar).
 
-### Pressão do tubo do transformador (etapa 1: só medição)
+### Pressão do tubo do transformador
 
 **Para que serve.** Quando o transformador esfria, o óleo contrai e ele **puxa** ar pelo secador. Se
 isso acontecer durante a regeneração, o vapor quente que sai da sílica iria para dentro do
-transformador. O objetivo é **travar** o secador (resistências e ventoinha desligadas) enquanto o
+transformador. Por isso o secador **trava** (resistências e ventoinha desligadas) enquanto o
 transformador puxa; expelindo ou parado, ele pode regenerar.
 
-**Etapa 1 (atual): só mede e simula.** Nada é desligado. O firmware calcula tudo como se fosse
-travar e mostra o que **travaria** e o que **liberaria**, para conferir com números reais antes de
-ligar a trava de verdade (etapa 2).
+**O que a trava faz (só no automático).**
+
+| Situação | Resistências e ventoinha | Ciclo |
+|---|---|---|
+| Transformador puxando ar | Desligadas na hora (inclusive na ventilação depois do ciclo) | Em andamento fica **pendente**: o tempo dele não corre (não conta nas 4 h) e ele é retomado quando liberar. Nenhum ciclo novo começa |
+| Referência ainda se formando (primeira hora) | Desligadas | Nenhum ciclo começa; um pendente espera a referência ficar pronta |
+| Sensor do tubo sem leitura | Desligadas | Igual: sem saber se o transformador puxa, não regenera. FALHA no display (vermelho fixo) |
+| Manual | Não atua | — |
+
+A ventilação de 6 min depois do ciclo continua contando o tempo enquanto está travada: se a trava
+durar mais que isso, ela simplesmente acaba sem ventilar.
+
+Repouso com a sílica seca não é afetado: a trava só aparece no display e no LED quando ela está
+**segurando** uma regeneração (ciclo pendente, ventilação parada ou meio acima do limite de ligar).
+Assim o transformador puxando de noite, com nada para secar, não acende alarme.
 
 **O sensor.** O BMP180 (canal 6 do mux) fica numa caixinha vedada sobre um furo pequeno no tubo que
 vai para o transformador, acima da válvula. A válvula só abre com uma diferença de pressão: quando o
@@ -183,66 +211,92 @@ queda lenta e deixaria de travar.
 
 **Desvio** = pressão agora − referência. Negativo = abaixo do normal (puxando).
 
-**Quando travaria.**
+**Quando trava.**
 
 - **Trava:** desvio abaixo de **−500 Pa** em **2 leituras seguidas**. Uma leitura errada isolada não
   trava: o contador zera na leitura seguinte.
-- **Referência congelada:** enquanto travaria, a referência não muda, e leituras abaixo do limite
+- **Referência congelada:** enquanto travado, a referência não muda, e leituras abaixo do limite
   nunca entram na média. Assim ela não "aprende" a pressão da puxada.
-- **Libera:** quando o desvio fica acima de **−250 Pa** por **3 min seguidos**, para não ficar
-  liga-desliga.
+- **Libera:** quando o desvio fica acima de **−250 Pa** (metade do limite) por **3 min seguidos**.
+  São 3 min **medindo dentro do permitido** (~15 leituras), não só 3 min de relógio: qualquer leitura
+  de −250 ou menos zera a contagem. Liberar na metade do limite, e não no próprio limite, evita
+  trava/solta com a pressão oscilando perto dos −500.
 
 Exemplo: referência 91.580 Pa; o transformador começa a puxar e a pressão cai para 91.000
-(desvio −580). Duas leituras depois, travaria. A pressão fica em 91.000 por 2 h: continua travaria,
+(desvio −580). Duas leituras depois, trava. A pressão fica em 91.000 por 2 h: continua travado,
 com a referência parada em 91.580. Quando o transformador para e a pressão volta para 91.500
-(desvio −80), depois de 3 min liberaria.
+(desvio −80), depois de 3 min libera e o ciclo pendente é retomado.
 
 **Depois de um reinício** (queda de energia, watchdog, atualização pelo `/update`). A referência é
-gravada na NVS (`presRef`) a cada 10 min, só quando está pronta e não está travaria. Ela só existe
+gravada na NVS (`presRef`) a cada 10 min, só quando está pronta e não está travada. Ela só existe
 depois da primeira hora de funcionamento. Ao religar, a primeira leitura é comparada com a salva:
 
 | Primeira leitura × salva | O que faz | Por quê |
 |---|---|---|
 | Diferença menor que 200 Pa | Usa a salva: a referência já vale na hora | Queda rápida de energia ou atualização: nada mudou |
-| **500 Pa ou mais abaixo** | **Travaria na hora**, com a salva congelada como referência | O transformador está puxando. Formar uma referência nova agora aprenderia a pressão da puxada e, 1 h depois, liberaria com ele ainda puxando |
+| **500 Pa ou mais abaixo** | **Trava na hora**, com a salva congelada como referência | O transformador está puxando. Formar uma referência nova agora aprenderia a pressão da puxada e, 1 h depois, liberaria com ele ainda puxando |
 | Qualquer outra (acima, ou só um pouco abaixo) | Descarta a salva e forma uma nova (1 h) | Não dá para saber se foi o tempo que mudou ou o transformador; acima não é perigoso |
 
-Sem referência salva (primeira instalação), ele forma uma nova. Montar na bancada e levar para o
+Formando referência nova, a regeneração espera 1 h (ver a tabela da trava). Sem referência salva
+(primeira instalação), ele forma uma nova; como a sílica vem seca, não há o que regenerar nessa
+primeira hora. Montar na bancada e levar para o
 campo funciona sozinho: a pressão cai ~12 Pa por metro de altitude, então com mais de uns 15–20 m de
 diferença a salva da bancada é descartada e ele forma outra no campo.
 
-**Segurança: no máximo 12 h travado.** Se ficar travaria por mais de **12 h** (o transformador não
+**Segurança: no máximo 12 h travado.** Não é outra trava: é uma saída para a mesma trava não ficar
+presa. O normal é ela soltar sozinha pela pressão (regra dos 3 min). O relógio de 12 h começa quando
+a trava ativa (se soltar e travar de novo, recomeça; depois de um reinício que já trava, conta de
+quando religou). Se ficar travado por mais de **12 h** (o transformador não
 costuma puxar tanto tempo seguido; o mais provável é a pressão do tempo ter mudado durante uma falta
-de energia longa), ele libera, **apaga a referência salva** e forma uma nova (1 h). Na página aparece
-um evento de aviso.
+de energia longa), ele libera, **apaga a referência salva** e forma uma nova (1 h, sem regenerar).
+Fica o alerta `ALERTA trava 12h` (vermelho piscando) até passar pela tela de alarmes, e um evento na
+página.
 
 **Onde aparece.**
 
-- **Página:** cartão "Pressão do tubo" com o desvio (vermelho quando travaria), a referência ou
-  "formando referência 12/60 min", há quanto tempo travaria, um gráfico do desvio e o mínimo e o
-  máximo do histórico (até 24 h). Eventos: "transformador puxando ar — o secador TRAVARIA
-  (simulação)", "normalizada — liberaria", "referência pronta" e "liberada pela segurança de 12 h".
-- **Display:** tela 3 (Sistema): `Tubo -12 Pa  ok`, `Tubo -520 Pa TRAVARIA` ou `Tubo ref 12/60 min`.
-- **Serial:** cada travaria / liberaria / referência aproveitada ou descartada.
+- **Página:** cartão "Pressão do tubo" com o desvio (vermelho quando travado), a referência ou
+  "formando referência 12/60 min — regeneração bloqueada até ficar pronta", há quanto tempo está
+  travado, um gráfico do desvio e o mínimo e o máximo do histórico (até 24 h). No manual, a nota diz
+  "(manual: sem trava)". O estado da regeneração mostra "Travado: transformador puxando ar pelo tubo
+  · ciclo pendente, retoma quando liberar". Eventos: "regeneração TRAVADA", "trava liberada",
+  "referência pronta" e "liberada pela segurança de 12 h".
+- **Display:** tela 1 com `TRAVADO` / `AGUARDANDO` (ver [Display](#lógica-de-controle)); tela 3:
+  `Tubo -12 Pa  ok`, `Tubo -520 Pa PUXANDO` ou `Tubo ref 12/60 min`.
+- **Alarmes:** `FALHA sens. tubo` (sensor sem leitura, vermelho fixo), `ALERTA transf. puxa` (só
+  quando a trava está segurando uma regeneração, vermelho piscando) e `ALERTA trava 12h`.
+- **Serial:** cada trava / liberação / referência aproveitada ou descartada.
 - **CSV** (`/historico.csv`): linhas "Desvio do tubo" a cada 2 min.
-- **/dados:** objeto `tubo` (pressão, referência, desvio, pronta, minutos, travaria, há quanto
-  tempo, quantas vezes, liberações por tempo).
+- **/dados:** objeto `tubo` (pressão, referência, desvio, pronta, minutos, travado (`travaria`), há
+  quanto tempo, quantas vezes, liberações por tempo, `bloqueiaRegeneracao`).
+
+**Onde ajustar os valores.** Nos `#define` do começo da seção "Pressao do tubo" de
+`src/teste_estagio_unico.cpp` (e iguais em `src/secador_rede_propria.cpp`), marcados com
+`>>> VALORES PRA AJUSTAR DEPOIS DE MEDIR <<<`. Ver a tabela de [parâmetros](#parâmetros-teste_estagio_unicocpp).
+O principal é `LIMITE_TRAVA_PRESSAO_PA`: olhar o gráfico do desvio com o transformador puxando de
+verdade e escolher um valor que a puxada sempre passa, mas a variação normal não.
+
+Mantenha o formato dos números ao trocar: `f` no fim marca `float` (número com vírgula; sem ele seria
+`double`, que o ESP32-S3 calcula mais devagar) e `UL` marca `unsigned long` (inteiro de 32 bits sem
+sinal, o tipo do `millis()`, para a conta do tempo em ms não estourar). Exemplos:
+
+```cpp
+#define LIMITE_TRAVA_PRESSAO_PA 350.0f                  // 350 Pa
+#define TEMPO_LIBERAR_TRAVA_MS (5UL * 60UL * 1000UL)     // 5 min
+#define TEMPO_MAXIMO_TRAVA_MS (8UL * 3600UL * 1000UL)    // 8 h
+```
 
 **Limitações (um sensor só).**
 
 - **Queda lenta:** se a pressão cair devagar, a referência acompanha uma parte. No teste da lógica,
   uma queda de 600 Pa em 20 min chegou a −490 e não travou. Quedas em poucos minutos travam. O
-  gráfico do desvio na etapa 1 mostra como é a queda real.
+  gráfico do desvio mostra como é a queda real.
 - **O limite precisa ficar abaixo da pressão de abertura da válvula:** puxando, o tubo fica perto
   dessa pressão e não muito abaixo. Se a válvula abre a ~500 Pa, um limite de −500 travaria "às
   vezes"; algo como 60–70% dela é mais seguro.
 - **Ventoinha:** se ligar/desligar a ventoinha mexer na pressão do tubo, isso aparece no gráfico e a
   lógica vai precisar ignorar esses momentos.
-
-**Etapa 2 (a fazer).** Travar de verdade: resistências e ventoinha desligadas, ciclo fica pendente
-(o tempo travado não conta nas 4 h), nenhum ciclo começa travado nem com a referência ainda se
-formando, sensor do tubo sem leitura trava com FALHA (vermelho fixo), aviso no display e na página e
-LED vermelho piscando. Limite ajustável pela página.
+- **Valores ainda não medidos em campo:** 500 Pa, 2 leituras e 3 min são valores iniciais. Conferir
+  com o gráfico do desvio e ajustar (ver "Onde ajustar os valores").
 
 ### Parâmetros (`teste_estagio_unico.cpp`)
 
@@ -265,7 +319,7 @@ LED vermelho piscando. Limite ajustável pela página.
 | `AUTOTESTE_SUBIDA_C` / `AUTOTESTE_TEMPO_RESISTENCIA_MS` | 3 / 5 min | Subida mínima de cada metade no autoteste |
 | `TEMPO_VOLTAR_TELA_MS` | 60 s | Display volta sozinho para a tela 1 |
 | `MINUTOS_REFERENCIA_PRESSAO` | 60 | Janela da referência de pressão do tubo (min) |
-| `LIMITE_TRAVA_PRESSAO_PA` | 500 | Desvio que travaria o secador (Pa, por enquanto só simulação); libera acima da metade |
+| `LIMITE_TRAVA_PRESSAO_PA` | 500 | Desvio (Pa, para baixo) que trava a regeneração; libera acima da metade (−250) |
 | `LEITURAS_PARA_TRAVAR` / `TEMPO_LIBERAR_TRAVA_MS` | 2 / 3 min | Leituras seguidas para travar / tempo normal para liberar |
 | `TOLERANCIA_REFERENCIA_SALVA_PA` | 200 | Ao religar, diferença máxima para reaproveitar a referência salva |
 | `INTERVALO_SALVAR_REFERENCIA_MS` | 10 min | Gravação da referência na NVS |
@@ -297,7 +351,7 @@ página viu desde que abriu.
 | Rota | Função |
 |---|---|
 | `GET /` | Página (`include/pagina_web.h`) |
-| `GET /dados` | Estado atual em JSON, lido a cada 2 s: `sensores`, `ciclo` (aquecendo, tempo, pendente, esgotado, ventilação, último ciclo), `metades` (ligada, potência, emergência), `tubo` (pressão, referência, desvio, travaria), limites, rede, motivo e etapa do último reinício |
+| `GET /dados` | Estado atual em JSON, lido a cada 2 s: `sensores`, `ciclo` (aquecendo, tempo, pendente, esgotado, ventilação, último ciclo), `metades` (ligada, potência, emergência), `tubo` (pressão, referência, desvio, travado, se bloqueia a regeneração), limites, rede, motivo e etapa do último reinício |
 | `GET /historico` | Séries dos gráficos (a cada 30 s) e o desvio do tubo (`desvioTubo`) |
 | `GET /historico.csv` | Histórico em CSV (inclui as linhas "Desvio do tubo") |
 | `GET /modo?manual=0\|1` | Automático / manual |
@@ -338,7 +392,6 @@ Modbus RTU) foram retirados. Eles continuam no histórico do Git (commit `a722f6
 - Pinos definitivos dos botões (hoje TELA e TESTE estão nos pads de GPIO4 e GPIO5).
 - Versão com a rede própria do secador, depois da fonte nova.
 - Relés de contato seco (falha fail-safe, regenerando, saturação) e Modbus RTU para o SCADA.
-- Pressão do tubo, etapa 2: travar de verdade (resistências e ventoinha desligadas, ciclo pendente)
-  quando o transformador puxar, com o limite escolhido a partir das medições.
+- Pressão do tubo: medir a puxada real e ajustar `LIMITE_TRAVA_PRESSAO_PA` e os tempos da trava.
 - Detecção de resistência queimada e regeneração de reserva por tempo.
 - Número real de ciclos da sílica (hoje 5000, valor de exemplo).

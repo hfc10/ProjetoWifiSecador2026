@@ -779,7 +779,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
             <span class="rotulo">Pressão do tubo</span>
             <span class="valor num" id="valorDesvioTubo">--<span class="unid">Pa</span></span>
             <span class="nota" id="notaTubo">BMP180</span>
-            <canvas id="graficoTubo" style="width:100%;height:32px;display:block;margin-top:4px"></canvas>
+            <span class="nota" id="notaTendenciaTubo" title="Tendência = quanto a pressão do tubo sobe ou desce por hora (reta pelos últimos 15 min). No automático, escolhe a hora de regenerar; a trava continua como última proteção."></span>
+            <canvas id="graficoTubo" title="Desvio (Pa)" style="width:100%;height:32px;display:block;margin-top:4px"></canvas>
+            <canvas id="graficoTendenciaTubo" title="Tendência (Pa/h)" style="width:100%;height:32px;display:block;margin-top:2px"></canvas>
             <span class="nota" id="notaTubo24h"></span>
           </div>
           <div class="tile-grande">
@@ -1130,6 +1132,9 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
       ciclos: d.ciclosSilica, uptime: d.uptime, ok: d.sensores.map(function (s) { return s.ok; }),
       travaria: !!(d.tubo && d.tubo.travaria), refPronta: !!(d.tubo && d.tubo.referenciaPronta),
       liberacoesTubo: d.tubo ? d.tubo.liberacoesPorTempo || 0 : 0,
+      estadoTubo: d.tubo ? d.tubo.estado : null,
+      comAviso: d.tubo ? d.tubo.travasComAviso || 0 : 0, semAviso: d.tubo ? d.tubo.travasSemAviso || 0 : 0,
+      pausasTend: d.tubo ? d.tubo.pausasPorTendencia || 0 : 0, partidasPrazo: d.tubo ? d.tubo.partidasPorPrazo || 0 : 0,
     };
     var agora = anteriorEventos;
     var desvioTexto = d.tubo && d.tubo.desvioPa != null ? ' (desvio ' + comSinal(d.tubo.desvioPa) + ' Pa)' : '';
@@ -1147,6 +1152,23 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     if (agora.liberacoesTubo > a.liberacoesTubo) {
       registrarEvento('aviso', 'Pressão do tubo: travaria há mais de ' + Math.round((d.tubo.travaMaximaSeg || 43200) / 3600) +
         ' h e foi liberada pela segurança; referência descartada, formando outra (regeneração bloqueada nessa 1 h)');
+    }
+    // tendencia (fase 1, so medicao): entrada em aquecendo / expelindo / esfriando e o aviso antes da trava
+    if (agora.estadoTubo !== a.estadoTubo && TEXTO_ESTADO_TUBO_EVENTO[agora.estadoTubo]) {
+      registrarEvento('info', 'Pressão do tubo: ' + TEXTO_ESTADO_TUBO_EVENTO[agora.estadoTubo] +
+        (d.tubo.inclinacaoPaH != null ? ' (tendência ' + comSinal(d.tubo.inclinacaoPaH) + ' Pa/h)' : ''));
+    }
+    if (agora.comAviso > a.comAviso) {
+      registrarEvento('info', 'Pressão do tubo: a tendência avisou ' + d.tubo.antecipacaoMin + ' min antes da trava');
+    }
+    if (agora.semAviso > a.semAviso) registrarEvento('info', 'Pressão do tubo: trava sem aviso da tendência');
+    if (agora.pausasTend > a.pausasTend) {
+      registrarEvento('aviso', 'Regeneração pausada: transformador esfriando' +
+        (d.tubo.inclinacaoPaH != null ? ' (tendência ' + comSinal(d.tubo.inclinacaoPaH) + ' Pa/h)' : '') + ' — ciclo pendente');
+    }
+    if (agora.partidasPrazo > a.partidasPrazo) {
+      registrarEvento('aviso', 'Regeneração iniciada pelo prazo de espera (' + Math.round(d.tubo.prazoEsperaSeg / 3600) +
+        ' h) sem hora boa; a trava de -' + d.tubo.limitePa + ' Pa continua valendo');
     }
     if (agora.refPronta && !a.refPronta && d.tubo.referenciaPa != null) {
       registrarEvento('info', 'Pressão do tubo: referência pronta (' + d.tubo.referenciaPa.toFixed(0) + ' Pa)');
@@ -1318,6 +1340,12 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
   // -12 / +8 (Pa)
   function comSinal(v) { return (v > 0 ? '+' : '') + Math.round(v); }
 
+  // Estado do transformador calculado pela tendencia da pressao do tubo (fase 1: so medicao)
+  var TEXTO_ESTADO_TUBO = { calculando: 'calculando', estavel: 'estável', aquecendo: 'aquecendo',
+    expelindo: 'expelindo (parado em cima)', esfriando: 'esfriando', puxando: 'puxando' };
+  var TEXTO_ESTADO_TUBO_EVENTO = { aquecendo: 'transformador aquecendo', expelindo: 'transformador parou em cima (expelindo)',
+    esfriando: 'transformador esfriando' };
+
   // Cartao "Pressao do tubo": desvio (pressao agora - media da ultima hora), referencia, trava (no
   // automatico, transformador puxando = regeneracao travada; no manual so aviso) e o desvio do
   // historico (ate 24 h).
@@ -1342,15 +1370,35 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         nota.textContent = 'referência ' + t.referenciaPa.toFixed(0) + ' Pa · trava abaixo de -' + t.limitePa.toFixed(0) + ' Pa';
       }
     }
-    var serie = ((historicoWifi && historicoWifi.dados.desvioTubo) || []).filter(function (v) { return v != null; });
+    // tendencia (1a derivada): Pa/h e o estado calculado; so medicao, nao mexe no controle
+    var notaTend = document.getElementById('notaTendenciaTubo');
+    if (!t || t.pressaoPa == null || !t.estado) notaTend.textContent = '';
+    else if (t.inclinacaoPaH == null) notaTend.textContent = 'tendência: calculando (' + t.minutosTendencia + '/' + t.janelaTendenciaMin + ' min)';
+    else notaTend.textContent = 'tendência ' + comSinal(t.inclinacaoPaH) + ' Pa/h · ' + (TEXTO_ESTADO_TUBO[t.estado] || t.estado) +
+      ' · limite ±' + t.limiteInclinacaoPaH + ' Pa/h' + (t.usaTendencia ? (d.modoManual ? ' · manual: não atua' : ' · decide a hora de regenerar') : ' · só medição');
+    notaTend.style.color = t && (t.estado === 'esfriando' || t.estado === 'puxando') ? 'var(--danger)' : '';
+
+    var dados = historicoWifi ? historicoWifi.dados : {};
+    var serie = (dados.desvioTubo || []).filter(function (v) { return v != null; });
+    var serieTend = (dados.inclinacaoTubo || []).filter(function (v) { return v != null; });
+    var canvasTend = document.getElementById('graficoTendenciaTubo');
+    if (serie.length >= 2) desenharSparkline(canvas, serie, '#a78bfa');
+    else canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+    if (serieTend.length >= 2) desenharSparkline(canvasTend, serieTend, '#38bdf8');
+    else canvasTend.getContext('2d').clearRect(0, 0, canvasTend.width, canvasTend.height);
+    var partes = [];
     if (serie.length >= 2) {
-      desenharSparkline(canvas, serie, '#a78bfa');
-      nota24.textContent = 'histórico: mín ' + comSinal(Math.min.apply(null, serie)) + ' · máx ' +
-        comSinal(Math.max.apply(null, serie)) + ' Pa' + (t && t.vezesTravaria ? ' · travaria ' + t.vezesTravaria + 'x' : '');
-    } else {
-      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
-      nota24.textContent = '';
+      partes.push('desvio (roxo): ' + comSinal(Math.min.apply(null, serie)) + ' a ' + comSinal(Math.max.apply(null, serie)) + ' Pa');
     }
+    if (serieTend.length >= 2) {
+      partes.push('tendência (azul): ' + comSinal(Math.min.apply(null, serieTend)) + ' a ' + comSinal(Math.max.apply(null, serieTend)) + ' Pa/h');
+    }
+    if (t && t.vezesTravaria) partes.push('travou ' + t.vezesTravaria + 'x');
+    if (t && (t.travasComAviso || t.travasSemAviso)) {
+      partes.push('avisou antes em ' + t.travasComAviso + ' de ' + (t.travasComAviso + t.travasSemAviso) +
+        (t.antecipacaoMin != null ? ' (último: ' + t.antecipacaoMin + ' min antes)' : ''));
+    }
+    nota24.textContent = partes.join(' · ');
   }
 
   // Barra de umidade do cartao (sufixo 'Maior' ou 'Base') com o marcador do limite do automatico
@@ -1735,7 +1783,22 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         (ciclo.desdeSeg != null ? ' · há ' + formatarDuracao(ciclo.desdeSeg) : '') +
         (!d.modoManual && ciclo.tempoSeg ? ' · ciclo ' + formatarDuracao(ciclo.tempoSeg) + ' de ' + horasMaximoCiclo(d) + ' h' : '');
     } else if (ciclo.posVentilacaoSeg > 0) {
-      atividade = 'Ventilando depois do ciclo · faltam ' + formatarDuracao(ciclo.posVentilacaoSeg);
+      atividade = tubo && tubo.pausadoPorTendencia
+        ? 'Pausado: transformador esfriando · ventilando para tirar o vapor, faltam ' + formatarDuracao(ciclo.posVentilacaoSeg)
+        : 'Ventilando depois do ciclo · faltam ' + formatarDuracao(ciclo.posVentilacaoSeg);
+    } else if (tubo && tubo.aguardandoTendencia) {
+      // fase 2: o automatico quer regenerar e espera a hora boa pela tendencia da pressao
+      var espera = ' · esperando há ' + formatarDuracao(tubo.esperaSeg) + ' (regenera de qualquer jeito com ' +
+        Math.round(tubo.prazoEsperaSeg / 3600) + ' h)';
+      if (tubo.motivoEspera === 'esfriando') {
+        atividade = 'Aguardando: transformador esfriando (tendência ' + comSinal(tubo.inclinacaoPaH) + ' Pa/h)' + espera;
+      } else if (tubo.motivoEspera === 'tendencia') {
+        atividade = 'Aguardando a tendência da pressão (' + tubo.minutosTendencia + '/' + tubo.janelaTendenciaMin + ' min)' + espera;
+      } else {
+        atividade = 'Aguardando hora melhor: transformador estável, regenera ao aquecer ou com ' +
+          Math.round(tubo.esperaHoraMelhorSeg / 3600) + ' h de espera' + espera;
+      }
+      if (ciclo.pendente) atividade += ' · ciclo pendente';
     } else if (ciclo.pendente) {
       atividade = 'Ciclo pendente: retoma assim que os sensores forem lidos';
     } else if (ciclo.esgotado) {

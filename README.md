@@ -95,6 +95,10 @@ capacitores junto do módulo.
   referência de pressão ainda se formando, resistências e ventoinha ficam desligadas e nenhum ciclo
   começa. Um ciclo em andamento fica pendente e é retomado ao liberar (ver
   [Pressão do tubo](#pressão-do-tubo-do-transformador)).
+- **Hora de regenerar pela tendência da pressão:** com a sílica pedindo secagem, o ciclo começa de
+  preferência com o transformador aquecendo ou expelindo, e é pausado se ele começar a esfriar. A
+  trava acima continua como última proteção (ver
+  [Tendência da pressão do tubo](#tendência-da-pressão-do-tubo)).
 
 **Calor:** cada metade tem um controle de potência PI com previsão, num PWM lento de janela de
 20 s, para segurar o seu sensor (meio inferior / topo) no alvo (padrão 85 °C, ajustável de 30 a
@@ -119,11 +123,13 @@ para a primeira. Ao trocar, a primeira linha mostra por 1,5 s o nome e o número
    temperatura e potência de cada metade, umidade contra os limites e o último ciclo. Quando a
    pressão do tubo segura uma regeneração, mostra `TRAVADO   tubo puxa` (ou `sem sensor`) ou
    `AGUARDANDO  ref.tubo`, o desvio do tubo e o motivo (ciclo pendente, ventilação parada ou sílica
-   pedindo secagem). O rodapé alterna o IP e os ciclos feitos e, com alarme, mostra só os alarmes.
+   pedindo secagem). Esperando a hora boa pela tendência, mostra `AGUARDANDO` com o motivo
+   (`esfriando`, `hora boa`) e o tempo de espera. O rodapé alterna o IP e os ciclos feitos e, com
+   alarme, mostra só os alarmes.
 2. **Sensores:** a coluna de cima para baixo, com temperatura, umidade relativa e umidade absoluta
    (g/m³) de cada sensor.
-3. **Sistema:** ciclos feitos e duração do último, pressão do tubo do transformador (desvio, ou o
-   tempo formando a referência), IP (ou o alerta de WiFi), tempo ligado e temperatura da placa.
+3. **Sistema:** ciclos feitos e duração do último, pressão do tubo do transformador (desvio e estado,
+   alternando com a tendência em Pa/h, ou o tempo formando a referência), IP (ou o alerta de WiFi), tempo ligado e temperatura da placa.
 
 Com alarme ativo, entra uma **tela de alarmes** logo depois da primeira (3 por vez).
 
@@ -262,6 +268,97 @@ página.
 - **Valores ainda não medidos em campo:** 500 Pa, 2 leituras e 3 min são valores iniciais. Conferir
   com o gráfico do desvio e ajustar (ver [Parâmetros](#parâmetros-teste_estagio_unicocpp)).
 
+### Tendência da pressão do tubo
+
+**Objetivo.** A trava atua quando o transformador já está puxando ar. A tendência (primeira
+derivada da pressão do tubo) identifica se ele está **aquecendo ou esfriando**, para o automático
+regenerar na melhor hora e parar **antes** de a válvula abrir para dentro. A trava de −500 Pa
+continua por baixo, como última proteção. Só atua no automático.
+
+**Princípio.** Com a válvula fechada, o tubo e o espaço de gás do transformador formam um volume
+fechado, e a pressão acompanha o volume do óleo:
+
+| Pressão do tubo | Transformador |
+|---|---|
+| Subindo | Aquecendo (vai expelir) |
+| Parada em cima, depois de subir | Expelindo ou perto disso |
+| Descendo | Esfriando (vai puxar) |
+| Parada embaixo, abaixo do limite da trava | Puxando |
+
+A tendência e o nível são usados juntos, porque com a válvula aberta a pressão para no limite e a
+derivada fica perto de zero mesmo com ar passando.
+
+**Cálculo.**
+
+1. A cada minuto, a média das leituras daquele minuto entra numa janela com os últimos **15
+   minutos**. Todas as leituras entram, inclusive com a trava ativa (a referência congela, a
+   tendência não).
+2. A **inclinação** é a reta de mínimos quadrados pelos 15 pontos, usando o instante real de cada
+   média, convertida para **Pa/h**. Usar todos os pontos, e não só o primeiro e o último, reduz o
+   efeito do ruído do sensor.
+3. Fica disponível 15 min depois de ligar ou de o sensor voltar a ler.
+
+**Estados calculados** (vale o primeiro da lista que se aplicar):
+
+| Estado | Condição |
+|---|---|
+| Puxando | Trava da pressão ativa |
+| Calculando | Menos de 15 min de leitura |
+| Esfriando | Inclinação ≤ −150 Pa/h por 5 min seguidos |
+| Aquecendo | Inclinação ≥ +150 Pa/h por 5 min seguidos |
+| Expelindo | Depois de "aquecendo", parou de subir tendo subido 300 Pa ou mais. Sai ao confirmar outro estado ou ao perder metade da subida |
+| Estável | Nenhum dos anteriores |
+
+"Esfriando" e "aquecendo" só terminam quando a inclinação volta para menos da metade do limite
+(75 Pa/h), para não alternar com a pressão oscilando perto dos 150.
+
+**Limite de 150 Pa/h.** Separa a variação do tempo atmosférico da variação causada pelo
+transformador. Dias normais variam cerca de 10–50 Pa/h e frentes frias 100–300 Pa/h. A velocidade do
+transformador ainda não foi medida. O limite precisa ficar acima da maior variação atmosférica do
+local e abaixo da variação típica do transformador.
+
+**Antecipação.** Quando a trava dispara pela puxada, o firmware verifica se o estado passou por
+"esfriando" nas 6 h anteriores. Se passou, registra quantos minutos antes o aviso veio; se não,
+conta uma trava sem aviso. Esse número mostra quanto a tendência antecipa a puxada:
+
+- poucos minutos ou travas sem aviso: o ganho é pequeno, e quem protege é a trava;
+- dezenas de minutos ou mais: a pausa pela tendência acontece bem antes da puxada.
+
+**Registro.** Inclinação a cada 2 min no histórico (24 h, RAM) e no CSV ("Tendência do tubo", Pa/h);
+estado, inclinação e antecipação em `/dados`; mudanças de estado e antecipação no Serial; estado e
+inclinação na tela 3 do display.
+
+**Avaliação recomendada.**
+
+1. **Bancada (sem transformador):** a inclinação mostra o ruído do sensor e o tempo atmosférico. O
+   estado deve ficar quase sempre em "estável". A maior inclinação observada, principalmente com
+   chuva ou frente fria, define o piso do limite.
+2. **Bancada com regeneração:** verificar se ventoinha e resistências alteram a pressão do tubo.
+3. **Transformador:** comparar o perfil diário (subida, platô, descida, puxada) com as inclinações
+   e conferir a antecipação registrada.
+
+**Uso no controle (automático).** Com a sílica pedindo secagem (ou um ciclo pendente):
+
+| Estado | Começar ou retomar o ciclo | Durante o ciclo |
+|---|---|---|
+| Aquecendo / Expelindo | Na hora (melhor hora: o ar sai pela válvula) | Continua |
+| Estável | Depois de **2 h** esperando por uma hora melhor | Continua |
+| Esfriando | Espera | **Pausa**: resistências desligam, a ventoinha segue 6 min tirando o vapor e o ciclo fica pendente |
+| Calculando | Espera (15 min depois de ligar) | — |
+| Puxando | Trava de −500 Pa (resistências e ventoinha desligadas) | Trava |
+
+- **Prazo máximo de espera: 6 h.** Se a hora boa não vier, o ciclo começa em qualquer estado, para
+  a sílica não saturar esperando. Esse ciclo não pausa por "esfriando"; só a trava o interrompe.
+- O ciclo pausado é retomado pelas mesmas regras de começar. O tempo de pausa não conta nas 4 h.
+- Esperar pela tendência não é alarme: o display mostra `AGUARDANDO` com o motivo e o tempo de
+  espera, e o LED amarelo fica apagado.
+- `USAR_TENDENCIA_NO_CONTROLE` em `false` desliga o uso no controle; a tendência continua sendo
+  calculada e registrada.
+
+**Valores iniciais.** Limite, espera e prazo ainda não foram medidos em campo. Com limite baixo
+demais, variações do tempo atmosférico atrasam a regeneração (sem risco, porque a trava continua);
+com limite alto demais, a tendência deixa de antecipar e quem protege é a trava.
+
 ### Parâmetros (`teste_estagio_unico.cpp`)
 
 | Constante | Valor | Descrição |
@@ -288,6 +385,14 @@ página.
 | `TOLERANCIA_REFERENCIA_SALVA_PA` | 200 | Ao religar, diferença máxima para reaproveitar a referência salva |
 | `INTERVALO_SALVAR_REFERENCIA_MS` | 10 min | Gravação da referência na NVS |
 | `TEMPO_MAXIMO_TRAVA_MS` | 12 h | Segurança: trava mais longa libera e forma referência nova |
+| `JANELA_TENDENCIA_MIN` | 15 | Minutos usados no cálculo da inclinação da pressão |
+| `LIMITE_INCLINACAO_PA_H` | 150 | Inclinação (Pa/h) para "esfriando" / "aquecendo"; sai abaixo da metade |
+| `MINUTOS_CONFIRMAR_TENDENCIA` | 5 | Minutos seguidos acima do limite para confirmar o estado |
+| `NIVEL_EXPELINDO_PA` | 300 | Subida mínima (Pa) para "expelindo" |
+| `JANELA_ANTECIPACAO_MS` | 6 h | Tempo máximo entre "esfriando" e a trava para contar como aviso |
+| `USAR_TENDENCIA_NO_CONTROLE` | true | A tendência decide a hora de regenerar (`false` = só medição) |
+| `ESPERA_HORA_MELHOR_MS` | 2 h | Com o transformador estável, quanto espera por aquecendo/expelindo antes de começar |
+| `PRAZO_MAXIMO_ESPERA_MS` | 6 h | Depois disso começa em qualquer estado (só a trava segura) |
 | `WIFI_TIMEOUT_SEGURANCA_MS` | 30 min | Desliga tudo sem WiFi |
 | `POTENCIA_WIFI` | 19,5 dBm | Potência de transmissão (máximo) |
 
@@ -315,9 +420,9 @@ página viu desde que abriu.
 | Rota | Função |
 |---|---|
 | `GET /` | Página (`include/pagina_web.h`) |
-| `GET /dados` | Estado atual em JSON, lido a cada 2 s: `sensores`, `ciclo` (aquecendo, tempo, pendente, esgotado, ventilação, último ciclo), `metades` (ligada, potência, emergência), `tubo` (pressão, referência, desvio, travado, se bloqueia a regeneração), limites, rede, motivo e etapa do último reinício |
-| `GET /historico` | Séries dos gráficos (a cada 30 s) e o desvio do tubo (`desvioTubo`) |
-| `GET /historico.csv` | Histórico em CSV (inclui as linhas "Desvio do tubo") |
+| `GET /dados` | Estado atual em JSON, lido a cada 2 s: `sensores`, `ciclo` (aquecendo, tempo, pendente, esgotado, ventilação, último ciclo), `metades` (ligada, potência, emergência), `tubo` (pressão, referência, desvio, travado, se bloqueia a regeneração, tendência, estado, antecipação), limites, rede, motivo e etapa do último reinício |
+| `GET /historico` | Séries dos gráficos (a cada 30 s), o desvio (`desvioTubo`) e a tendência (`inclinacaoTubo`) do tubo |
+| `GET /historico.csv` | Histórico em CSV (inclui as linhas "Desvio do tubo" e "Tendência do tubo") |
 | `GET /modo?manual=0\|1` | Automático / manual |
 | `GET /saida-manual?id=N&estado=0\|1` | 0 = metade de baixo, 1 = metade de cima, 2 = Ventoinha 1, 3 = Ventoinha 2. Só no manual, exceto a Ventoinha 2 |
 | `GET /limites?ligar=&desligar=&temp=` | Grava limites (só no manual) |
@@ -357,5 +462,7 @@ Modbus RTU) foram retirados. Eles continuam no histórico do Git (commit `a722f6
 - Versão com a rede própria do secador, depois da fonte nova.
 - Relés de contato seco (falha fail-safe, regenerando, saturação) e Modbus RTU para o SCADA.
 - Pressão do tubo: medir a puxada real e ajustar `LIMITE_TRAVA_PRESSAO_PA` e os tempos da trava.
+- Tendência da pressão: medir na bancada e no transformador e ajustar `LIMITE_INCLINACAO_PA_H`,
+  `ESPERA_HORA_MELHOR_MS` e `PRAZO_MAXIMO_ESPERA_MS`; deixar os limites ajustáveis pela página.
 - Detecção de resistência queimada e regeneração de reserva por tempo.
 - Número real de ciclos da sílica (hoje 5000, valor de exemplo).

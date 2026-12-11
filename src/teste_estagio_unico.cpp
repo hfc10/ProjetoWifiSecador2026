@@ -533,6 +533,219 @@ void adicionarMediaMinutoPressao(float media) {
   recalcularReferenciaPressao();
 }
 
+// ----------------------------------------------------------------------------
+// Tendencia da pressao do tubo (1a derivada): calculo e estado (o uso no controle e a fase 2, abaixo)
+// ----------------------------------------------------------------------------
+// A cada minuto entra a media das leituras daquele minuto (todas, inclusive travado: a referencia
+// congela, a tendencia nao). A inclinacao e a reta de minimos quadrados pelas ultimas
+// JANELA_TENDENCIA_MIN medias, com o tempo real de cada uma (x em minutos, y em Pa):
+//   inclinacao = soma((x - xm) * (y - ym)) / soma((x - xm)^2) * 60   ->  Pa/h
+// Estado calculado do transformador (o primeiro que valer, de cima pra baixo):
+//   PUXANDO    trava da pressao ativa
+//   CALCULANDO menos de JANELA_TENDENCIA_MIN minutos de leitura
+//   ESFRIANDO  inclinacao <= -LIMITE_INCLINACAO_PA_H por MINUTOS_CONFIRMAR_TENDENCIA minutos seguidos
+//   AQUECENDO  inclinacao >= +LIMITE_INCLINACAO_PA_H por MINUTOS_CONFIRMAR_TENDENCIA minutos seguidos
+//              (ESFRIANDO/AQUECENDO so saem quando a inclinacao voltar pra menos da metade do limite)
+//   EXPELINDO  depois de AQUECENDO, parou de subir tendo subido NIVEL_EXPELINDO_PA ou mais (parado em
+//              cima); sai quando confirmar outro estado ou perder metade da subida
+//   ESTAVEL    nenhum dos outros
+// Antecipacao: quando a trava dispara pela puxada, se o estado passou por ESFRIANDO nas ultimas
+// JANELA_ANTECIPACAO_MS, guarda quantos minutos antes a tendencia avisou; senao conta uma trava
+// sem aviso. E o numero que decide se vale usar a tendencia no controle (fase 2).
+// >>> VALORES PRA AJUSTAR DEPOIS DE MEDIR (aqui e no secador_rede_propria.cpp) <<<
+#define JANELA_TENDENCIA_MIN 15
+#define LIMITE_INCLINACAO_PA_H 150.0f
+#define MINUTOS_CONFIRMAR_TENDENCIA 5
+#define NIVEL_EXPELINDO_PA 300.0f
+#define JANELA_ANTECIPACAO_MS (6UL * 3600UL * 1000UL)
+
+#define TUBO_CALCULANDO 0
+#define TUBO_ESTAVEL 1
+#define TUBO_AQUECENDO 2
+#define TUBO_EXPELINDO 3
+#define TUBO_ESFRIANDO 4
+#define TUBO_PUXANDO 5
+const char* NOMES_ESTADO_TUBO[] = { "calculando", "estavel", "aquecendo", "expelindo", "esfriando", "puxando" };
+const char* CURTOS_ESTADO_TUBO[] = { "calc.", "ESTAVEL", "AQUECE", "EXPELE", "ESFRIA", "PUXANDO" };
+
+float mediasTendencia[JANELA_TENDENCIA_MIN];
+unsigned long temposTendenciaMs[JANELA_TENDENCIA_MIN];
+int quantMediasTendencia = 0;      // posicoes validas (enche de 0 em diante; depois e um anel)
+int posMediasTendencia = 0;        // proxima posicao a gravar (com o anel cheio, a mais antiga)
+double somaMinutoTendencia = 0;
+int leiturasMinutoTendencia = 0;
+float inclinacaoPressao = NAN;     // Pa/h; NAN = calculando
+int estadoTubo = TUBO_CALCULANDO;
+int minutosCaindo = 0;             // minutos seguidos com inclinacao <= -limite
+int minutosSubindo = 0;            // minutos seguidos com inclinacao >= +limite
+bool esfriandoMarcado = false;     // passou por ESFRIANDO e ainda nao travou
+unsigned long inicioEsfriandoMs = 0;
+float pressaoInicioSubida = NAN;   // onde a subida comecou (ver atualizarEstadoTubo)
+int antecipacaoMin = -1;           // ultima antecipacao (min); -1 = nenhuma ainda
+uint32_t travasComAviso = 0;       // desde que o ESP ligou
+uint32_t travasSemAviso = 0;
+
+// Reta de minimos quadrados pelas medias da janela; resultado em Pa/h.
+void calcularInclinacaoPressao() {
+  if (quantMediasTendencia < JANELA_TENDENCIA_MIN) {
+    inclinacaoPressao = NAN;
+    return;
+  }
+  int inicio = posMediasTendencia;
+  unsigned long t0 = temposTendenciaMs[inicio];
+  double somaX = 0, somaY = 0;
+  for (int k = 0; k < JANELA_TENDENCIA_MIN; k++) {
+    int i = (inicio + k) % JANELA_TENDENCIA_MIN;
+    somaX += (temposTendenciaMs[i] - t0) / 60000.0;
+    somaY += mediasTendencia[i];
+  }
+  double xm = somaX / JANELA_TENDENCIA_MIN;
+  double ym = somaY / JANELA_TENDENCIA_MIN;
+  double num = 0, den = 0;
+  for (int k = 0; k < JANELA_TENDENCIA_MIN; k++) {
+    int i = (inicio + k) % JANELA_TENDENCIA_MIN;
+    double dx = (temposTendenciaMs[i] - t0) / 60000.0 - xm;
+    num += dx * (mediasTendencia[i] - ym);
+    den += dx * dx;
+  }
+  inclinacaoPressao = den > 0 ? num / den * 60.0 : NAN;
+}
+
+void adicionarMediaMinutoTendencia(float media, unsigned long agora) {
+  mediasTendencia[posMediasTendencia] = media;
+  temposTendenciaMs[posMediasTendencia] = agora;
+  posMediasTendencia = (posMediasTendencia + 1) % JANELA_TENDENCIA_MIN;
+  if (quantMediasTendencia < JANELA_TENDENCIA_MIN) quantMediasTendencia++;
+  calcularInclinacaoPressao();
+  if (isnan(inclinacaoPressao)) {
+    minutosCaindo = 0;
+    minutosSubindo = 0;
+  } else {
+    minutosCaindo = inclinacaoPressao <= -LIMITE_INCLINACAO_PA_H ? minutosCaindo + 1 : 0;
+    minutosSubindo = inclinacaoPressao >= LIMITE_INCLINACAO_PA_H ? minutosSubindo + 1 : 0;
+  }
+}
+
+// Sensor sem leitura: a reta comeca de novo quando ele voltar.
+void zerarTendencia() {
+  quantMediasTendencia = 0;
+  posMediasTendencia = 0;
+  somaMinutoTendencia = 0;
+  leiturasMinutoTendencia = 0;
+  inclinacaoPressao = NAN;
+  minutosCaindo = 0;
+  minutosSubindo = 0;
+  estadoTubo = TUBO_CALCULANDO;
+  esfriandoMarcado = false;
+  pressaoInicioSubida = NAN;
+}
+
+// Ultima media de minuto da tendencia (menos ruido que a leitura solta); NAN se ainda nao tem.
+float ultimaMediaTendencia() {
+  if (quantMediasTendencia == 0) return NAN;
+  return mediasTendencia[(posMediasTendencia + JANELA_TENDENCIA_MIN - 1) % JANELA_TENDENCIA_MIN];
+}
+
+void atualizarEstadoTubo(unsigned long agora) {
+  float meioLimite = LIMITE_INCLINACAO_PA_H / 2;
+  float pressaoMinuto = ultimaMediaTendencia();
+  float subida = isnan(pressaoInicioSubida) ? NAN : pressaoMinuto - pressaoInicioSubida;
+  int novo = TUBO_ESTAVEL;
+  if (travariaPressao) novo = TUBO_PUXANDO;
+  else if (isnan(inclinacaoPressao)) novo = TUBO_CALCULANDO;
+  else if (estadoTubo == TUBO_ESFRIANDO && inclinacaoPressao <= -meioLimite) novo = TUBO_ESFRIANDO;
+  else if (estadoTubo == TUBO_AQUECENDO && inclinacaoPressao >= meioLimite) novo = TUBO_AQUECENDO;
+  else if (minutosCaindo >= MINUTOS_CONFIRMAR_TENDENCIA) novo = TUBO_ESFRIANDO;
+  else if (minutosSubindo >= MINUTOS_CONFIRMAR_TENDENCIA) novo = TUBO_AQUECENDO;
+  else if (estadoTubo == TUBO_AQUECENDO && subida >= NIVEL_EXPELINDO_PA) novo = TUBO_EXPELINDO;
+  else if (estadoTubo == TUBO_EXPELINDO && subida >= NIVEL_EXPELINDO_PA / 2) novo = TUBO_EXPELINDO;
+  if (novo == estadoTubo) return;
+  // base da subida: a media mais antiga da janela (a subida ja vinha antes de confirmar)
+  if (novo == TUBO_AQUECENDO) pressaoInicioSubida = mediasTendencia[posMediasTendencia];
+  if (novo == TUBO_ESFRIANDO) {
+    esfriandoMarcado = true;
+    inicioEsfriandoMs = agora;
+  }
+  if (novo == TUBO_AQUECENDO || novo == TUBO_EXPELINDO) esfriandoMarcado = false;
+  estadoTubo = novo;
+  Serial.printf("Pressao do tubo: %s (inclinacao %.0f Pa/h, desvio %.0f Pa)\n",
+                NOMES_ESTADO_TUBO[novo], inclinacaoPressao, desvioPressao);
+}
+
+// Chamada quando a trava dispara pela puxada: a tendencia avisou antes?
+void registrarAntecipacao(unsigned long agora) {
+  if (esfriandoMarcado && agora - inicioEsfriandoMs <= JANELA_ANTECIPACAO_MS) {
+    antecipacaoMin = (int)((agora - inicioEsfriandoMs) / 60000UL);
+    travasComAviso++;
+    Serial.printf("Pressao do tubo: a tendencia avisou %d min antes da trava\n", antecipacaoMin);
+  } else {
+    travasSemAviso++;
+    Serial.println("Pressao do tubo: trava sem aviso da tendencia");
+  }
+  esfriandoMarcado = false;
+}
+
+// ----------------------------------------------------------------------------
+// Tendencia no controle (FASE 2): escolhe a hora de regenerar. So no automatico.
+// ----------------------------------------------------------------------------
+// A trava de -500 Pa (bloqueioPressao) continua por baixo de tudo, como ultima protecao.
+//  - Comecar ou retomar um ciclo (tendenciaPermiteComecar):
+//      AQUECENDO / EXPELINDO  -> na hora (melhor hora: o ar sai, nao ha risco de puxar)
+//      ESTAVEL                -> depois de esperar ESPERA_HORA_MELHOR_MS por uma hora melhor
+//      ESFRIANDO / CALCULANDO -> espera
+//      esperando ha PRAZO_MAXIMO_ESPERA_MS -> comeca em qualquer estado (so a trava segura), pra
+//                                silica nao saturar esperando; esse ciclo nao pausa por ESFRIANDO
+//  - Regenerando e o estado vira ESFRIANDO: pausa (resistencias desligam, a ventoinha segue
+//    TEMPO_POS_VENTILACAO_MS pra tirar o vapor antes da puxada) e o ciclo fica pendente.
+// USAR_TENDENCIA_NO_CONTROLE false volta a fase 1 (so medicao).
+#define USAR_TENDENCIA_NO_CONTROLE true
+#define ESPERA_HORA_MELHOR_MS (2UL * 3600UL * 1000UL)
+#define PRAZO_MAXIMO_ESPERA_MS (6UL * 3600UL * 1000UL)
+
+#define PERMITE_NAO 0
+#define PERMITE_HORA_BOA 1
+#define PERMITE_ESTAVEL 2
+#define PERMITE_PRAZO 3
+
+unsigned long esperaTendenciaDesdeMs = 0;  // 0 = nao esta esperando
+bool aguardandoTendencia = false;  // automatico querendo regenerar e a tendencia segurando
+bool pausadoPorTendencia = false;  // o ciclo pendente foi pausado por ESFRIANDO
+bool cicloPorPrazo = false;        // ciclo comecou pelo prazo: nao pausa por ESFRIANDO
+uint32_t pausasPorTendencia = 0;   // desde que o ESP ligou
+uint32_t partidasPorPrazo = 0;
+
+// Marca desde quando o automatico quer regenerar sem estar aquecendo.
+void atualizarEsperaTendencia(unsigned long agora, bool querRegenerar, bool aquecendo) {
+  if (!querRegenerar || aquecendo) esperaTendenciaDesdeMs = 0;
+  else if (esperaTendenciaDesdeMs == 0) esperaTendenciaDesdeMs = agora ? agora : 1;
+}
+
+unsigned long esperaTendenciaMs(unsigned long agora) {
+  return esperaTendenciaDesdeMs ? agora - esperaTendenciaDesdeMs : 0;
+}
+
+int tendenciaPermiteComecar(unsigned long agora) {
+  if (!USAR_TENDENCIA_NO_CONTROLE) return PERMITE_HORA_BOA;
+  unsigned long esperando = esperaTendenciaMs(agora);
+  if (estadoTubo == TUBO_AQUECENDO || estadoTubo == TUBO_EXPELINDO) return PERMITE_HORA_BOA;
+  if (esperando >= PRAZO_MAXIMO_ESPERA_MS) return PERMITE_PRAZO;
+  if (estadoTubo == TUBO_ESTAVEL && esperando >= ESPERA_HORA_MELHOR_MS) return PERMITE_ESTAVEL;
+  return PERMITE_NAO;
+}
+
+bool tendenciaPedePausa() {
+  return USAR_TENDENCIA_NO_CONTROLE && estadoTubo == TUBO_ESFRIANDO && !cicloPorPrazo;
+}
+
+// Motivo curto da espera (display e /dados); "" = nao esta esperando
+const char* motivoEsperaTendencia() {
+  if (!aguardandoTendencia) return "";
+  if (estadoTubo == TUBO_ESFRIANDO) return "esfriando";
+  if (estadoTubo == TUBO_CALCULANDO) return "tendencia";
+  if (estadoTubo == TUBO_PUXANDO) return "puxando";
+  return "hora boa";
+}
+
 // Chamada a cada leitura do BMP180 do tubo (rodizio dos sensores: ~12 s, ~24 s aquecendo).
 void processarPressaoTubo() {
   const Sensor &tubo = sensores[S_TUBO];
@@ -540,6 +753,7 @@ void processarPressaoTubo() {
   if (!tubo.ok) {
     desvioPressao = NAN;
     leiturasAbaixoPressao = 0;
+    zerarTendencia();
     return;
   }
   float pressao = tubo.umidadeOuPressao;
@@ -580,6 +794,7 @@ void processarPressaoTubo() {
     if (desvioPressao < -LIMITE_TRAVA_PRESSAO_PA) leiturasAbaixoPressao++;
     else leiturasAbaixoPressao = 0;
     if (!travariaPressao && leiturasAbaixoPressao >= LEITURAS_PARA_TRAVAR) {
+      registrarAntecipacao(agora);
       iniciarTravaPressao("transformador puxando");
     } else if (travariaPressao) {
       if (desvioPressao > -LIMITE_TRAVA_PRESSAO_PA / 2) {
@@ -599,12 +814,19 @@ void processarPressaoTubo() {
     somaMinutoPressao += pressao;
     leiturasMinutoPressao++;
   }
+  // ... e -> tendencia (todas as leituras)
+  somaMinutoTendencia += pressao;
+  leiturasMinutoTendencia++;
   if (agora - inicioMinutoPressaoMs >= 60000UL) {
     inicioMinutoPressaoMs = agora;
     if (leiturasMinutoPressao > 0) adicionarMediaMinutoPressao(somaMinutoPressao / leiturasMinutoPressao);
     somaMinutoPressao = 0;
     leiturasMinutoPressao = 0;
+    adicionarMediaMinutoTendencia(somaMinutoTendencia / leiturasMinutoTendencia, agora);
+    somaMinutoTendencia = 0;
+    leiturasMinutoTendencia = 0;
   }
+  atualizarEstadoTubo(agora);
 
   if (referenciaPressaoPronta && !travariaPressao &&
       agora - ultimoSalvarReferenciaMs >= INTERVALO_SALVAR_REFERENCIA_MS) {
@@ -629,20 +851,33 @@ const char* motivoBloqueioPressao() {
 
 // "tubo" do /dados (NAN vira null)
 int escreverTuboJson(char *destino, size_t tamanho) {
-  char pressao[16], referencia[16], desvio[16];
+  char pressao[16], referencia[16], desvio[16], inclinacao[16], antecipacao[16];
   const Sensor &tubo = sensores[S_TUBO];
   if (tubo.ok) snprintf(pressao, sizeof(pressao), "%.0f", tubo.umidadeOuPressao); else strcpy(pressao, "null");
   if (!isnan(referenciaPressao)) snprintf(referencia, sizeof(referencia), "%.0f", referenciaPressao); else strcpy(referencia, "null");
   if (!isnan(desvioPressao)) snprintf(desvio, sizeof(desvio), "%.0f", desvioPressao); else strcpy(desvio, "null");
+  if (!isnan(inclinacaoPressao)) snprintf(inclinacao, sizeof(inclinacao), "%.0f", inclinacaoPressao); else strcpy(inclinacao, "null");
+  if (antecipacaoMin >= 0) snprintf(antecipacao, sizeof(antecipacao), "%d", antecipacaoMin); else strcpy(antecipacao, "null");
   return snprintf(destino, tamanho,
     "\"tubo\":{\"pressaoPa\":%s,\"referenciaPa\":%s,\"desvioPa\":%s,\"referenciaPronta\":%s,"
     "\"minutosReferencia\":%d,\"minutosNecessarios\":%d,\"travaria\":%s,\"vezesTravaria\":%lu,\"limitePa\":%.0f,"
-    "\"travaDesdeSeg\":%lu,\"travaMaximaSeg\":%lu,\"liberacoesPorTempo\":%lu,\"bloqueiaRegeneracao\":%s},",
+    "\"travaDesdeSeg\":%lu,\"travaMaximaSeg\":%lu,\"liberacoesPorTempo\":%lu,\"bloqueiaRegeneracao\":%s,"
+    "\"inclinacaoPaH\":%s,\"estado\":\"%s\",\"limiteInclinacaoPaH\":%.0f,\"minutosTendencia\":%d,"
+    "\"janelaTendenciaMin\":%d,\"antecipacaoMin\":%s,\"travasComAviso\":%lu,\"travasSemAviso\":%lu,"
+    "\"usaTendencia\":%s,\"aguardandoTendencia\":%s,\"motivoEspera\":\"%s\",\"esperaSeg\":%lu,"
+    "\"esperaHoraMelhorSeg\":%lu,\"prazoEsperaSeg\":%lu,\"pausadoPorTendencia\":%s,\"cicloPorPrazo\":%s,"
+    "\"pausasPorTendencia\":%lu,\"partidasPorPrazo\":%lu},",
     pressao, referencia, desvio, referenciaPressaoPronta ? "true" : "false", quantMediasPressao,
     MINUTOS_REFERENCIA_PRESSAO, travariaPressao ? "true" : "false", (unsigned long)vezesTravariaPressao,
     LIMITE_TRAVA_PRESSAO_PA, travariaPressao ? (millis() - inicioTravaPressaoMs) / 1000UL : 0UL,
     TEMPO_MAXIMO_TRAVA_MS / 1000UL, (unsigned long)liberacoesPorTempoPressao,
-    (!modoManual && bloqueioPressao()) ? "true" : "false");
+    (!modoManual && bloqueioPressao()) ? "true" : "false",
+    inclinacao, NOMES_ESTADO_TUBO[estadoTubo], LIMITE_INCLINACAO_PA_H, quantMediasTendencia,
+    JANELA_TENDENCIA_MIN, antecipacao, (unsigned long)travasComAviso, (unsigned long)travasSemAviso,
+    USAR_TENDENCIA_NO_CONTROLE ? "true" : "false", aguardandoTendencia ? "true" : "false",
+    motivoEsperaTendencia(), esperaTendenciaMs(millis()) / 1000UL, ESPERA_HORA_MELHOR_MS / 1000UL,
+    PRAZO_MAXIMO_ESPERA_MS / 1000UL, pausadoPorTendencia ? "true" : "false", cicloPorPrazo ? "true" : "false",
+    (unsigned long)pausasPorTendencia, (unsigned long)partidasPorPrazo);
 }
 
 // ============================================================================
@@ -658,7 +893,8 @@ float histTemperatura[TOTAL_SENSORES][HIST_TAMANHO];
 float histUmidadePressao[TOTAL_SENSORES][HIST_TAMANHO];
 int histQuantidade[TOTAL_SENSORES] = {0};
 float histDesvio[HIST_TAMANHO];  // desvio da pressao do tubo (Pa); NAN = sem leitura/referencia
-int histQuantDesvio = 0;
+float histInclinacao[HIST_TAMANHO];  // tendencia da pressao do tubo (Pa/h); NAN = calculando
+int histQuantDesvio = 0;           // vale pros dois (gravados juntos)
 
 // Guarda um ponto no historico do sensor; quando enche, descarta o mais antigo.
 void registrarPontoHistorico(int idx, float temperatura, float umidadeOuPressao) {
@@ -684,8 +920,10 @@ void registrarHistoricoSensores() {
   }
   if (histQuantDesvio == HIST_TAMANHO) {
     memmove(histDesvio, histDesvio + 1, (HIST_TAMANHO - 1) * sizeof(float));
+    memmove(histInclinacao, histInclinacao + 1, (HIST_TAMANHO - 1) * sizeof(float));
     histQuantDesvio--;
   }
+  histInclinacao[histQuantDesvio] = inclinacaoPressao;
   histDesvio[histQuantDesvio++] = desvioPressao;
 }
 
@@ -766,6 +1004,8 @@ void encerrarCiclo() {
   cicloIncompleto = false;
   segundosCiclo = 0;
   salvarCiclo();
+  pausadoPorTendencia = false;
+  cicloPorPrazo = false;
 }
 
 // Escreve nos pinos o estado atual. Chamada a cada volta do loop(): cada resistencia fica ligada
@@ -857,6 +1097,8 @@ void atualizarPotencia(int i, float dtSeg) {
 //    ainda se formando. Desliga resistencias e ventoinha (inclusive na pos-ventilacao, cujo tempo
 //    continua correndo), o ciclo fica pendente (o tempo dele nao corre) e nenhum ciclo comeca; ao
 //    liberar, o ciclo pendente e retomado.
+//  - Tendencia (fase 2, ver tendenciaPermiteComecar): escolhe a hora de comecar/retomar e pausa o
+//    ciclo quando o transformador comeca a esfriar. A trava acima continua valendo por baixo.
 // So considera sensores com leitura valida (ok): sensor ausente nunca liga nada.
 // No modo manual so roda o corte do manual; cada metade liga pelo seu botao.
 void controlarCiclo() {
@@ -865,6 +1107,7 @@ void controlarCiclo() {
   ultimoControlePotenciaMs = agora;
 
   if (modoManual) {
+    aguardandoTendencia = false;
     aplicarCorteManual();
     for (int i = 0; i < TOTAL_METADES; i++) atualizarPotencia(i, dtSeg);
     return;
@@ -876,6 +1119,20 @@ void controlarCiclo() {
   // Trava por pressao: para de aquecer na hora; cicloIncompleto continua true (ciclo pendente)
   bool travadoPressao = bloqueioPressao();
   if (travadoPressao && leitoAquecendo()) definirLeito(false);
+
+  // Tendencia (fase 2): transformador comecou a esfriar -> pausa antes da puxada. As resistencias
+  // desligam e a ventoinha segue TEMPO_POS_VENTILACAO_MS tirando o vapor; o ciclo fica pendente.
+  if (!travadoPressao && leitoAquecendo() && tendenciaPedePausa()) {
+    definirLeito(false);
+    posVentilando = true;
+    inicioPosVentilacaoMs = agora;
+    pausadoPorTendencia = true;
+    pausasPorTendencia++;
+    Serial.printf("Tendencia: transformador esfriando (%.0f Pa/h) - regeneracao pausada\n", inclinacaoPressao);
+  }
+  bool querRegenerar = cicloIncompleto || (!travaTempoMaximo && meioUmido());
+  atualizarEsperaTendencia(agora, querRegenerar, leitoAquecendo());
+  aguardandoTendencia = false;
 
   if (leitoAquecendo()) {
     // 1) Desligamento (concluido ou tempo maximo)
@@ -902,8 +1159,16 @@ void controlarCiclo() {
     if (cicloIncompleto && leitoSeco()) encerrarCiclo();  // reboot quase no fim: nada a retomar
     bool retomar = cicloIncompleto;
     bool novo = !cicloIncompleto && !travaTempoMaximo && meioUmido();
-    if (retomar || novo) {
+    int permite = (retomar || novo) ? tendenciaPermiteComecar(agora) : PERMITE_NAO;
+    aguardandoTendencia = (retomar || novo) && permite == PERMITE_NAO;
+    if (permite != PERMITE_NAO) {
       definirLeito(true);
+      pausadoPorTendencia = false;
+      cicloPorPrazo = permite == PERMITE_PRAZO;
+      if (cicloPorPrazo) {
+        partidasPorPrazo++;
+        Serial.println("Tendencia: prazo de espera vencido - regenerando sem hora boa");
+      }
       // Ciclo retomado continua contando o tempo de antes; ciclo novo comeca do zero.
       if (novo) {
         cicloIncompleto = true;
@@ -930,7 +1195,8 @@ void controlarCiclo() {
   if (posVentilando && (agora - inicioPosVentilacaoMs >= TEMPO_POS_VENTILACAO_MS || leitoAquecendo())) {
     posVentilando = false;
   }
-  ventoinhaLigada = !travadoPressao && (leitoAquecendo() || cicloIncompleto || posVentilando);
+  // ventoinha: aquecendo ou ventilando (fim de ciclo ou pausa da tendencia); parada esperando
+  ventoinhaLigada = !travadoPressao && (leitoAquecendo() || posVentilando);
 }
 
 // ============================================================================
@@ -1117,6 +1383,12 @@ void handleHistorico() {
     if (isnan(histDesvio[i])) escreverHistorico("%snull", (i > 0 ? "," : ""));
     else escreverHistorico("%s%.0f", (i > 0 ? "," : ""), histDesvio[i]);
   }
+  // tendencia da pressao do tubo (Pa/h), mesmos pontos do desvio; null = calculando
+  escreverHistorico("],\"inclinacaoTubo\":[");
+  for (int i = 0; i < histQuantDesvio; i++) {
+    if (isnan(histInclinacao[i])) escreverHistorico("%snull", (i > 0 ? "," : ""));
+    else escreverHistorico("%s%.0f", (i > 0 ? "," : ""), histInclinacao[i]);
+  }
   escreverHistorico("]}");
 
   if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
@@ -1148,6 +1420,11 @@ void handleExportarCSV() {
     if (isnan(histDesvio[i])) continue;
     unsigned long segAtras = (unsigned long)(histQuantDesvio - 1 - i) * (HIST_INTERVALO_MS / 1000);
     escreverHistorico("Desvio do tubo;Pa;%lu;;%.0f\n", segAtras, histDesvio[i]);
+  }
+  for (int i = 0; i < histQuantDesvio; i++) {
+    if (isnan(histInclinacao[i])) continue;
+    unsigned long segAtras = (unsigned long)(histQuantDesvio - 1 - i) * (HIST_INTERVALO_MS / 1000);
+    escreverHistorico("Tendencia do tubo;Pa/h;%lu;;%.0f\n", segAtras, histInclinacao[i]);
   }
   if (posBlocoHistorico > 0) enviarPedaco(blocoHistorico, posBlocoHistorico);
   enviarPedaco("", 0);  // fim da resposta em pedacos
@@ -1562,6 +1839,7 @@ void executarAutoteste() {
       if (ruins > 0) autotesteComFalha = true;
       entrarEtapaAutoteste(AT_VENTOINHA);
       break;
+      
     }
 
     case AT_VENTOINHA:
@@ -1850,9 +2128,20 @@ void telaSituacao(String l[4]) {
     char relogio[8];
     snprintf(relogio, sizeof(relogio), "%lu:%02lu", resta / 60, resta % 60);
     l[0] = alinhar("VENTILANDO", relogio);
-    l[1] = ultimoCicloEsgotou ? "Ciclo esgotou tempo" : "Ciclo concluido";
-    l[2] = "Durou " + duracaoHM(duracaoUltimoCicloS) +
-           (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
+    if (pausadoPorTendencia) {
+      l[1] = "Pausa: transf.esfria";
+      l[2] = "Ciclo pendente " + duracaoHM((uint32_t)segundosCiclo);
+    } else {
+      l[1] = ultimoCicloEsgotou ? "Ciclo esgotou tempo" : "Ciclo concluido";
+      l[2] = "Durou " + duracaoHM(duracaoUltimoCicloS) +
+             (isnan(umidadeBaseFimCiclo) ? String("") : "  Base " + String((int)lroundf(umidadeBaseFimCiclo)) + "%");
+    }
+  } else if (aguardandoTendencia) {
+    // Querendo regenerar, esperando a hora boa pela tendencia da pressao (fase 2)
+    l[0] = alinhar("AGUARDANDO", motivoEsperaTendencia());
+    l[1] = textoTubo();
+    l[2] = "Espera " + duracaoHM(esperaTendenciaMs(millis()) / 1000UL) + " de " +
+           duracaoHM(PRAZO_MAXIMO_ESPERA_MS / 1000UL);
   } else {
     l[0] = "AUTOMATICO   Repouso";
     // sensor do meio mais umido x limite de ligar: quanto falta pra regenerar
@@ -1906,15 +2195,19 @@ void telaSensores(String l[4]) {
   }
 }
 
-// Linha do tubo do transformador: "Tubo -12 Pa        ok", "Tubo -520 Pa  PUXANDO"
-// ou, formando a referencia, "Tubo ref 12/60 min".
+// Linha do tubo do transformador, alternando a cada INTERVALO_RODAPE_MS com a tendencia:
+// "Tubo -12 Pa  ESTAVEL" / "Tendencia -210 Pa/h"; formando a referencia, "Tubo ref 12/60 min".
 String textoTubo() {
   if (!sensores[S_TUBO].ok) return "Tubo: sem leitura";
+  if (!isnan(inclinacaoPressao) && (millis() / INTERVALO_RODAPE_MS) % 2 == 1) {
+    return String("Tendencia ") + (inclinacaoPressao >= 0 ? "+" : "") +
+           String((int)lroundf(inclinacaoPressao)) + " Pa/h";
+  }
   if (!referenciaPressaoPronta) {
     return "Tubo ref " + String(quantMediasPressao) + "/" + String(MINUTOS_REFERENCIA_PRESSAO) + " min";
   }
   String desvio = (desvioPressao >= 0 ? "+" : "") + String((int)lroundf(desvioPressao)) + " Pa";
-  return alinhar("Tubo " + desvio, travariaPressao ? "PUXANDO" : "ok");
+  return alinhar("Tubo " + desvio, CURTOS_ESTADO_TUBO[estadoTubo]);
 }
 
 // Tela 3: sistema

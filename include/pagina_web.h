@@ -1168,7 +1168,7 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
     }
     if (agora.partidasPrazo > a.partidasPrazo) {
       registrarEvento('aviso', 'Regeneração iniciada pelo prazo de espera (' + Math.round(d.tubo.prazoEsperaSeg / 3600) +
-        ' h) sem hora boa; a trava de -' + d.tubo.limitePa + ' Pa continua valendo');
+        ' h) com o transformador esfriando; a trava de -' + d.tubo.limitePa + ' Pa continua valendo');
     }
     if (agora.refPronta && !a.refPronta && d.tubo.referenciaPa != null) {
       registrarEvento('info', 'Pressão do tubo: referência pronta (' + d.tubo.referenciaPa.toFixed(0) + ' Pa)');
@@ -1787,16 +1787,18 @@ const char PAGINA_HTML[] PROGMEM = R"PAGINA(
         ? 'Pausado: transformador esfriando · ventilando para tirar o vapor, faltam ' + formatarDuracao(ciclo.posVentilacaoSeg)
         : 'Ventilando depois do ciclo · faltam ' + formatarDuracao(ciclo.posVentilacaoSeg);
     } else if (tubo && tubo.aguardandoTendencia) {
-      // fase 2: o automatico quer regenerar e espera a hora boa pela tendencia da pressao
+      // fase 2: o automatico quer regenerar e a tendencia da pressao esta segurando
       var espera = ' · esperando há ' + formatarDuracao(tubo.esperaSeg) + ' (regenera de qualquer jeito com ' +
         Math.round(tubo.prazoEsperaSeg / 3600) + ' h)';
       if (tubo.motivoEspera === 'esfriando') {
         atividade = 'Aguardando: transformador esfriando (tendência ' + comSinal(tubo.inclinacaoPaH) + ' Pa/h)' + espera;
       } else if (tubo.motivoEspera === 'tendencia') {
         atividade = 'Aguardando a tendência da pressão (' + tubo.minutosTendencia + '/' + tubo.janelaTendenciaMin + ' min)' + espera;
+      } else if (tubo.motivoEspera === 'pausa') {
+        var faltam = Math.max(0, (tubo.retomarAposPausaSeg || 0) - (tubo.seguroHaSeg || 0));
+        atividade = 'Aguardando a pressão ficar estável depois da pausa · retoma em ' + formatarDuracao(faltam);
       } else {
-        atividade = 'Aguardando hora melhor: transformador estável, regenera ao aquecer ou com ' +
-          Math.round(tubo.esperaHoraMelhorSeg / 3600) + ' h de espera' + espera;
+        atividade = 'Aguardando a tendência da pressão' + espera;
       }
       if (ciclo.pendente) atividade += ' · ciclo pendente';
     } else if (ciclo.pendente) {

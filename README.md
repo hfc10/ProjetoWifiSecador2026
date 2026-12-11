@@ -95,9 +95,8 @@ capacitores junto do módulo.
   referência de pressão ainda se formando, resistências e ventoinha ficam desligadas e nenhum ciclo
   começa. Um ciclo em andamento fica pendente e é retomado ao liberar (ver
   [Pressão do tubo](#pressão-do-tubo-do-transformador)).
-- **Hora de regenerar pela tendência da pressão:** com a sílica pedindo secagem, o ciclo começa de
-  preferência com o transformador aquecendo ou expelindo, e é pausado se ele começar a esfriar. A
-  trava acima continua como última proteção (ver
+- **Tendência da pressão:** com o transformador esfriando, nenhum ciclo começa, e um ciclo em
+  andamento é pausado antes de ele puxar ar. A trava acima continua como última proteção (ver
   [Tendência da pressão do tubo](#tendência-da-pressão-do-tubo)).
 
 **Calor:** cada metade tem um controle de potência PI com previsão, num PWM lento de janela de
@@ -123,8 +122,8 @@ para a primeira. Ao trocar, a primeira linha mostra por 1,5 s o nome e o número
    temperatura e potência de cada metade, umidade contra os limites e o último ciclo. Quando a
    pressão do tubo segura uma regeneração, mostra `TRAVADO   tubo puxa` (ou `sem sensor`) ou
    `AGUARDANDO  ref.tubo`, o desvio do tubo e o motivo (ciclo pendente, ventilação parada ou sílica
-   pedindo secagem). Esperando a hora boa pela tendência, mostra `AGUARDANDO` com o motivo
-   (`esfriando`, `hora boa`) e o tempo de espera. O rodapé alterna o IP e os ciclos feitos e, com
+   pedindo secagem). Esperando pela tendência, mostra `AGUARDANDO` com o motivo (`esfriando`,
+   `tendencia` ou `pausa`) e o tempo de espera. O rodapé alterna o IP e os ciclos feitos e, com
    alarme, mostra só os alarmes.
 2. **Sensores:** a coluna de cima para baixo, com temperatura, umidade relativa e umidade absoluta
    (g/m³) de cada sensor.
@@ -272,7 +271,7 @@ página.
 
 **Objetivo.** A trava atua quando o transformador já está puxando ar. A tendência (primeira
 derivada da pressão do tubo) identifica se ele está **aquecendo ou esfriando**, para o automático
-regenerar na melhor hora e parar **antes** de a válvula abrir para dentro. A trava de −500 Pa
+não começar e parar **antes** de a válvula abrir para dentro. A trava de −500 Pa
 continua por baixo, como última proteção. Só atua no automático.
 
 **Princípio.** Com a válvula fechada, o tubo e o espaço de gás do transformador formam um volume
@@ -341,23 +340,27 @@ inclinação na tela 3 do display.
 
 | Estado | Começar ou retomar o ciclo | Durante o ciclo |
 |---|---|---|
-| Aquecendo / Expelindo | Na hora (melhor hora: o ar sai pela válvula) | Continua |
-| Estável | Depois de **2 h** esperando por uma hora melhor | Continua |
+| Aquecendo / Expelindo / Estável | Na hora | Continua |
 | Esfriando | Espera | **Pausa**: resistências desligam, a ventoinha segue 6 min tirando o vapor e o ciclo fica pendente |
 | Calculando | Espera (15 min depois de ligar) | — |
 | Puxando | Trava de −500 Pa (resistências e ventoinha desligadas) | Trava |
 
-- **Prazo máximo de espera: 6 h.** Se a hora boa não vier, o ciclo começa em qualquer estado, para
-  a sílica não saturar esperando. Esse ciclo não pausa por "esfriando"; só a trava o interrompe.
-- O ciclo pausado é retomado pelas mesmas regras de começar. O tempo de pausa não conta nas 4 h.
+- **Prazo máximo de espera: 6 h.** Se o transformador continuar esfriando, o ciclo começa assim
+  mesmo, para a sílica não saturar esperando. Esse ciclo não pausa por "esfriando"; só a trava o
+  interrompe.
+- **Retomar depois de uma pausa:** aquecendo ou expelindo retoma na hora; estável só depois de
+  **15 min seguidos** fora de "esfriando", para o ciclo não pausar e retomar várias vezes com a
+  queda oscilando perto do limite. O tempo de pausa não conta nas 4 h.
+- O perigo é só o transformador puxar ar, por isso o estável não espera uma hora "melhor":
+  esperar só atrasaria a regeneração.
 - Esperar pela tendência não é alarme: o display mostra `AGUARDANDO` com o motivo e o tempo de
   espera, e o LED amarelo fica apagado.
 - `USAR_TENDENCIA_NO_CONTROLE` em `false` desliga o uso no controle; a tendência continua sendo
   calculada e registrada.
 
-**Valores iniciais.** Limite, espera e prazo ainda não foram medidos em campo. Com limite baixo
-demais, variações do tempo atmosférico atrasam a regeneração (sem risco, porque a trava continua);
-com limite alto demais, a tendência deixa de antecipar e quem protege é a trava.
+**Valores iniciais.** Limite, tempo para retomar e prazo ainda não foram medidos em campo. Com
+limite baixo demais, variações do tempo atmosférico atrasam a regeneração (sem risco, porque a trava
+continua); com limite alto demais, a tendência deixa de antecipar e quem protege é a trava.
 
 ### Parâmetros (`teste_estagio_unico.cpp`)
 
@@ -391,7 +394,7 @@ com limite alto demais, a tendência deixa de antecipar e quem protege é a trav
 | `NIVEL_EXPELINDO_PA` | 300 | Subida mínima (Pa) para "expelindo" |
 | `JANELA_ANTECIPACAO_MS` | 6 h | Tempo máximo entre "esfriando" e a trava para contar como aviso |
 | `USAR_TENDENCIA_NO_CONTROLE` | true | A tendência decide a hora de regenerar (`false` = só medição) |
-| `ESPERA_HORA_MELHOR_MS` | 2 h | Com o transformador estável, quanto espera por aquecendo/expelindo antes de começar |
+| `TEMPO_RETOMAR_APOS_PAUSA_MS` | 15 min | Depois de uma pausa por esfriamento, tempo estável antes de retomar |
 | `PRAZO_MAXIMO_ESPERA_MS` | 6 h | Depois disso começa em qualquer estado (só a trava segura) |
 | `WIFI_TIMEOUT_SEGURANCA_MS` | 30 min | Desliga tudo sem WiFi |
 | `POTENCIA_WIFI` | 19,5 dBm | Potência de transmissão (máximo) |
@@ -463,6 +466,6 @@ Modbus RTU) foram retirados. Eles continuam no histórico do Git (commit `a722f6
 - Relés de contato seco (falha fail-safe, regenerando, saturação) e Modbus RTU para o SCADA.
 - Pressão do tubo: medir a puxada real e ajustar `LIMITE_TRAVA_PRESSAO_PA` e os tempos da trava.
 - Tendência da pressão: medir na bancada e no transformador e ajustar `LIMITE_INCLINACAO_PA_H`,
-  `ESPERA_HORA_MELHOR_MS` e `PRAZO_MAXIMO_ESPERA_MS`; deixar os limites ajustáveis pela página.
+  `TEMPO_RETOMAR_APOS_PAUSA_MS` e `PRAZO_MAXIMO_ESPERA_MS`; deixar os limites ajustáveis pela página.
 - Detecção de resistência queimada e regeneração de reserva por tempo.
 - Número real de ciclos da sílica (hoje 5000, valor de exemplo).
